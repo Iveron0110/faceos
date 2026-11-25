@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
+import android.os.Trace
 import android.util.Log
 import com.swu.ai.faceos.infer.DetectedFace
 import com.swu.ai.faceos.infer.FaceDetector
@@ -30,24 +31,28 @@ class FaceInferService : Service() {
 
         override fun detect(chwRgb: ByteArray, inputSize: Int): FloatArray {
             val t0 = SystemClock.elapsedRealtimeNanos()
+            Trace.beginSection("FaceOS/infer-service")
+            try {
+                // 懒加载：首个请求到来时才建会话（本进程主线程只有 onBind/onCreate，不会卡 UI）
+                val det = ensureDetector() ?: return floatArrayOf(0f, 0f)
 
-            // 懒加载：首个请求到来时才建会话（本进程主线程只有 onBind/onCreate，不会卡 UI）
-            val det = ensureDetector() ?: return floatArrayOf(0f, 0f)
-
-            // 数据完整性自检：长度对不上说明 Binder 传输被截断
-            if (chwRgb.size != 3 * inputSize * inputSize) {
-                Log.w(TAG, "帧长度异常 size=${chwRgb.size} expect=${3 * inputSize * inputSize}")
-                return floatArrayOf(0f, 0f)
-            }
-
-            val faces = runCatching { det.detectChw(chwRgb, scale = 1.0f) }
-                .getOrElse {
-                    Log.e(TAG, "推理失败", it)
-                    emptyList()
+                // 数据完整性自检：长度对不上说明 Binder 传输被截断
+                if (chwRgb.size != 3 * inputSize * inputSize) {
+                    Log.w(TAG, "帧长度异常 size=${chwRgb.size} expect=${3 * inputSize * inputSize}")
+                    return floatArrayOf(0f, 0f)
                 }
 
-            val svcMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
-            return pack(svcMs, faces)
+                val faces = runCatching { det.detectChw(chwRgb, scale = 1.0f) }
+                    .getOrElse {
+                        Log.e(TAG, "推理失败", it)
+                        emptyList()
+                    }
+
+                val svcMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+                return pack(svcMs, faces)
+            } finally {
+                Trace.endSection()
+            }
         }
 
         override fun servicePid(): Int = Process.myPid()

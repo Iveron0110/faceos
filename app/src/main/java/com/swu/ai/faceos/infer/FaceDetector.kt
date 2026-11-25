@@ -2,6 +2,7 @@ package com.swu.ai.faceos.infer
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Trace
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -78,7 +79,9 @@ class FaceDetector(
             longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong()),
         )
         try {
+            Trace.beginSection("FaceOS/ort-run")
             val result = session.run(mapOf(inputName to tensor))
+            Trace.endSection()
             try {
                 return decode(result, scale)
             } finally {

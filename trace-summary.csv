@@ -1,0 +1,7 @@
+﻿进程,段,次数,平均ms,P50ms,P95ms,最大ms
+主进程,FaceOS/overlay,241,0.02,0.0,0.0,0.1
+主进程,FaceOS/preprocess,90,3.66,3.3,5.5,6.1
+主进程,FaceOS/binder-call,90,35.75,35.1,49.7,57.9
+主进程,FaceOS/cam-frame,89,13.33,12.9,17.5,19.1
+AI 进程,FaceOS/ort-run,75,17.21,15.6,29.7,48.2
+AI 进程,FaceOS/infer-service,75,29.39,28.0,43.5,57.3

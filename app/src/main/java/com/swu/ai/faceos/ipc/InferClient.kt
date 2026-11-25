@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
 import android.os.SystemClock
+import android.os.Trace
 import android.util.Log
 import com.swu.ai.faceos.infer.DetectedFace
 import com.swu.ai.faceos.infer.PreparedFrame
@@ -100,7 +101,9 @@ class InferClient(
         worker.execute {
             val t0 = SystemClock.elapsedRealtimeNanos()
             try {
+                Trace.beginSection("FaceOS/binder-call")
                 val raw = p.detect(frame.chw, inputSize)
+                Trace.endSection()
                 val roundTrip = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
                 onResult(parse(raw, frame.scale, roundTrip))
             } catch (t: Throwable) {

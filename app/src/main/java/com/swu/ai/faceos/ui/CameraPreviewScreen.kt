@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.Process
 import android.os.SystemClock
+import android.os.Trace
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.ImageProxy
@@ -128,31 +129,41 @@ private fun DetectionPreview(
         controller.start { image ->
             // 隔帧检测：相机 30fps，检测 15fps，避免分析线程被长时间占满
             if (counter.incrementAndGet() % 2 != 0) return@start
+            Trace.beginSection("FaceOS/cam-frame")
+            try {
+                val prepStart = SystemClock.elapsedRealtimeNanos()
+                val bitmap = image.toUprightBitmap()
+                Trace.beginSection("FaceOS/preprocess")
+                val prepared = runCatching {
+                    Preprocessor.letterboxChw(bitmap, InferConfig.DET_INPUT_SIZE)
+                }.getOrNull()
+                Trace.endSection()
+                val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
+                val imageW = bitmap.width
+                val imageH = bitmap.height
+                bitmap.recycle()
+                if (prepared == null) return@start
 
-            val prepStart = SystemClock.elapsedRealtimeNanos()
-            val bitmap = image.toUprightBitmap()
-            val prepared = Preprocessor.letterboxChw(bitmap, InferConfig.DET_INPUT_SIZE)
-            val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
-            val imageW = bitmap.width
-            val imageH = bitmap.height
-            bitmap.recycle()
-
-            mainExecutor.execute {
-                frameSize = IntSize(imageW, imageH)
-            }
-
-            client.submit(prepared, InferConfig.DET_INPUT_SIZE) { reply ->
-                latency.record(reply.roundTripMs.toLong())
-                val snapshot = latency.snapshot()
-                val approxFps = if (reply.roundTripMs > 0f) (1000 / (reply.roundTripMs * 2)).toInt() else 0
                 mainExecutor.execute {
-                    faces = reply.faces
-                    stats = "样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
-                        "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
-                        "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
-                        "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.remotePid} | " +
-                        "丢帧 ${client.droppedCount()}"
+                    frameSize = IntSize(imageW, imageH)
                 }
+
+                client.submit(prepared, InferConfig.DET_INPUT_SIZE) { reply ->
+                    latency.record(reply.roundTripMs.toLong())
+                    val snapshot = latency.snapshot()
+                    val approxFps =
+                        if (reply.roundTripMs > 0f) (1000 / (reply.roundTripMs * 2)).toInt() else 0
+                    mainExecutor.execute {
+                        faces = reply.faces
+                        stats = "样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
+                            "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
+                            "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
+                            "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.remotePid} | " +
+                            "丢帧 ${client.droppedCount()}"
+                    }
+                }
+            } finally {
+                Trace.endSection()
             }
         }
         onDispose {
@@ -171,7 +182,8 @@ private fun DetectionPreview(
             val iw = frameSize.width
             val ih = frameSize.height
             if (iw == 0 || ih == 0) return@Canvas
-
+            Trace.beginSection("FaceOS/overlay")
+            try {
             val scale = min(size.width / iw.toFloat(), size.height / ih.toFloat())
             val dx = (size.width - iw * scale) / 2f
             val dy = (size.height - ih * scale) / 2f
@@ -188,6 +200,9 @@ private fun DetectionPreview(
                     size = Size(right - left, bottom - top),
                     style = Stroke(width = 3f),
                 )
+            }
+            } finally {
+                Trace.endSection()
             }
         }
 
