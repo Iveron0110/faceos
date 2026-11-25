@@ -20,3 +20,7 @@ local.properties
 *.bak
 /.idea/
 
+
+# 真机截图与本地校验图不入库（证据另存到报告目录）
+/screenshot-*.png
+/detect_check.png
