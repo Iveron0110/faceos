@@ -33,6 +33,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+          推理服务跑在独立进程 :ai（Process Management / Binder IPC）
+          主进程 :main 只做采集与渲染，AI 进程崩溃不影响界面存活
+        -->
+        <service
+            android:name=".ipc.FaceInferService"
+            android:exported="false"
+            android:process=":ai" />
     </application>
 
 </manifest>

@@ -38,6 +38,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // 第 3 周：主进程 ↔ :ai 进程 的 Binder 接口定义（IFaceInfer.aidl）
+        aidl = true
     }
 }
 

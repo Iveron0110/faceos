@@ -26,7 +26,8 @@ data class DetectedFace(
  * 输出：9 个张量 = 3 个 stride × {score[N,1], bbox[N,4], kps[N,10]}
  *       320 输入时 N = 3200 / 800 / 200（stride 8/16/32，每位置 2 个 anchor）
  *
- * 【操作系统视角】推理跑在 CameraX 的分析线程上，与 UI 主线程分离；
+ * 【操作系统视角】本类现在只跑在 :ai 进程的推理 Service 里，
+ * 会话在服务生命周期内常驻（不随 Activity 重建而重建），
  * 线程数固定 4（对齐天玑 8250 的 4 个大核），避免 A55 参与 barrier 同步。
  */
 class FaceDetector(
@@ -38,7 +39,11 @@ class FaceDetector(
     private val session: OrtSession
     private val inputName: String
 
+    /** 模型加载耗时（ms），用于证明"会话常驻"的收益 */
+    val loadMs: Long
+
     init {
+        val t0 = System.nanoTime()
         val options = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(InferConfig.INTRA_OP_THREADS)
             setInterOpNumThreads(1)
@@ -47,113 +52,97 @@ class FaceDetector(
         val modelBytes = context.assets.open(InferConfig.MODEL_DET).readBytes()
         session = env.createSession(modelBytes, options)
         inputName = session.inputNames.first()
+        loadMs = (System.nanoTime() - t0) / 1_000_000
     }
 
     /**
-     * @param bitmap 已按 sensor 方向旋转好的 ARGB 位图（不镜像）
-     * @return 过滤 + NMS 后人脸框，坐标对应 bitmap 像素
+     * 服务端入口：直接消费预处理好的 CHW 字节（来自主进程，已过 Binder）。
+     *
+     * @param scale 源图 → 模型输入的缩放比；返回坐标会按 1/scale 还原回源图
      */
-    fun detect(bitmap: Bitmap): List<DetectedFace> {
-        val srcW = bitmap.width
-        val srcH = bitmap.height
-        if (srcW == 0 || srcH == 0) return emptyList()
-
-        // 等比缩放到 inputSize 内，左上角对齐，剩余区域补 0（等价于 letterbox，但无居中偏移）
-        val scale = inputSize.toFloat() / max(srcW, srcH).toFloat()
-        val newW = (srcW * scale).roundToInt().coerceIn(1, inputSize)
-        val newH = (srcH * scale).roundToInt().coerceIn(1, inputSize)
-
-        val scaled = if (newW == srcW && newH == srcH) bitmap
-        else Bitmap.createScaledBitmap(bitmap, newW, newH, true)
-
-        val pixels = IntArray(newW * newH)
-        scaled.getPixels(pixels, 0, newW, 0, 0, newW, newH)
-        if (scaled !== bitmap) scaled.recycle()
-
-        // CHW + RGB 归一化
+    fun detectChw(chw: ByteArray, scale: Float = 1.0f): List<DetectedFace> {
         val planeSize = inputSize * inputSize
+        if (chw.size != 3 * planeSize) return emptyList()
+
+        // 一次遍历同时完成 byte→float 与归一化，避免两次内存往返
+        // 注意：Byte 是有符号的，必须 and 0xFF 还原成 0..255，否则 >127 的像素会变负数
         val buffer = FloatBuffer.allocate(3 * planeSize)
-        for (y in 0 until newH) {
-            val rowBase = y * newW
-            val dstRow = y * inputSize
-            for (x in 0 until newW) {
-                val p = pixels[rowBase + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                buffer.put(dstRow + x, (r - 127.5f) / 128.0f)
-                buffer.put(planeSize + dstRow + x, (g - 127.5f) / 128.0f)
-                buffer.put(2 * planeSize + dstRow + x, (b - 127.5f) / 128.0f)
-            }
+        for (i in 0 until 3 * planeSize) {
+            buffer.put(i, ((chw[i].toInt() and 0xFF) - 127.5f) / 128.0f)
         }
         buffer.rewind()
 
-        val inputTensor = OnnxTensor.createTensor(
+        val tensor = OnnxTensor.createTensor(
             env,
             buffer,
             longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong()),
         )
-
-        val candidates = ArrayList<DetectedFace>(32)
         try {
-            val result = session.run(mapOf(inputName to inputTensor))
+            val result = session.run(mapOf(inputName to tensor))
             try {
-                // 输出顺序：score(3) → bbox(3) → kps(3)，按 stride 8/16/32 排列
-                val strides = intArrayOf(8, 16, 32)
-                for (i in 0 until 3) {
-                    val stride = strides[i]
-                    val grid = inputSize / stride
-                    val cells = grid * grid
-
-                    val scores = (result.get(i).value as Array<FloatArray>)
-                    val bboxes = (result.get(i + 3).value as Array<FloatArray>)
-                    val kpss = (result.get(i + 6).value as Array<FloatArray>)
-                    val anchorsPerCell = scores.size / cells
-
-                    for (y in 0 until grid) {
-                        for (x in 0 until grid) {
-                            val cx = (x * stride).toFloat()
-                            val cy = (y * stride).toFloat()
-                            for (a in 0 until anchorsPerCell) {
-                                val idx = (y * grid + x) * anchorsPerCell + a
-                                val s = scores[idx][0]
-                                if (s < InferConfig.DET_SCORE_THRESHOLD) continue
-
-                                val bd = bboxes[idx]
-                                val x1 = cx - bd[0] * stride
-                                val y1 = cy - bd[1] * stride
-                                val x2 = cx + bd[2] * stride
-                                val y2 = cy + bd[3] * stride
-
-                                val kp = kpss[idx]
-                                val lm = FloatArray(10)
-                                for (k in 0 until 5) {
-                                    lm[k * 2] = cx + kp[k * 2] * stride
-                                    lm[k * 2 + 1] = cy + kp[k * 2 + 1] * stride
-                                }
-
-                                // 映射回源图坐标
-                                candidates.add(
-                                    DetectedFace(
-                                        x1 = x1 / scale,
-                                        y1 = y1 / scale,
-                                        x2 = x2 / scale,
-                                        y2 = y2 / scale,
-                                        score = s,
-                                        landmarks = lm.map { it / scale }.toFloatArray(),
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
+                return decode(result, scale)
             } finally {
                 result.close()
             }
         } finally {
-            inputTensor.close()
+            tensor.close()
         }
+    }
 
+    /**
+     * 离线/调试入口：直接吃 Bitmap（相册照片验证、第 2 周的 Python 对照用）。
+     * @param bitmap 已按 sensor 方向旋转好的 ARGB 位图（不镜像）
+     */
+    fun detect(bitmap: Bitmap): List<DetectedFace> {
+        val prepared = Preprocessor.letterboxChw(bitmap, inputSize)
+        return detectChw(prepared.chw, prepared.scale)
+    }
+
+    private fun decode(result: OrtSession.Result, scale: Float): List<DetectedFace> {
+        val candidates = ArrayList<DetectedFace>(32)
+        // 输出顺序：score(3) → bbox(3) → kps(3)，按 stride 8/16/32 排列
+        val strides = intArrayOf(8, 16, 32)
+        for (i in 0 until 3) {
+            val stride = strides[i]
+            val grid = inputSize / stride
+            val cells = grid * grid
+
+            val scores = result.get(i).value as Array<FloatArray>
+            val bboxes = result.get(i + 3).value as Array<FloatArray>
+            val kpss = result.get(i + 6).value as Array<FloatArray>
+            val anchorsPerCell = scores.size / cells
+
+            for (y in 0 until grid) {
+                val cy = (y * stride).toFloat()
+                for (x in 0 until grid) {
+                    val cx = (x * stride).toFloat()
+                    for (a in 0 until anchorsPerCell) {
+                        val idx = (y * grid + x) * anchorsPerCell + a
+                        val s = scores[idx][0]
+                        if (s < InferConfig.DET_SCORE_THRESHOLD) continue
+
+                        val bd = bboxes[idx]
+                        val kp = kpss[idx]
+                        val lm = FloatArray(10)
+                        for (k in 0 until 5) {
+                            lm[k * 2] = (cx + kp[k * 2] * stride) / scale
+                            lm[k * 2 + 1] = (cy + kp[k * 2 + 1] * stride) / scale
+                        }
+
+                        candidates.add(
+                            DetectedFace(
+                                x1 = (cx - bd[0] * stride) / scale,
+                                y1 = (cy - bd[1] * stride) / scale,
+                                x2 = (cx + bd[2] * stride) / scale,
+                                y2 = (cy + bd[3] * stride) / scale,
+                                score = s,
+                                landmarks = lm,
+                            )
+                        )
+                    }
+                }
+            }
+        }
         return nms(candidates, InferConfig.DET_NMS_THRESHOLD, maxResults = 5)
     }
 

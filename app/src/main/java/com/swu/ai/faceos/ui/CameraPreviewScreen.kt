@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.os.Process
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,15 +41,21 @@ import androidx.lifecycle.LifecycleOwner
 import com.swu.ai.faceos.bench.LatencyRecorder
 import com.swu.ai.faceos.camera.CameraController
 import com.swu.ai.faceos.infer.DetectedFace
-import com.swu.ai.faceos.infer.FaceDetector
+import com.swu.ai.faceos.infer.InferConfig
+import com.swu.ai.faceos.infer.Preprocessor
+import com.swu.ai.faceos.ipc.InferClient
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
- * 前置摄像头实时预览 + SCRFD 人脸检测叠加（第 2 周交付）。
+ * 前置预览 + 人脸检测叠加（第 2 周交付 / 第 3 周改为跨进程推理）。
  *
- * 数据流：CameraX(ImageAnalysis, RGBA_8888) → 旋转成正常方向 → 等比缩放进 320×320
- *        → ONNX Runtime(CPU, 4 线程) → 置信度过滤 + NMS → 叠加画框
+ * 数据流（跨进程）：
+ *   CameraX(ImageAnalysis, RGBA_8888)
+ *     → :main 进程：旋转摆正 → letterbox 到 320×320 并落成 CHW 字节
+ *     → Binder（IFaceInfer.detect，一次内核拷贝）
+ *     → :ai 进程：ONNX Runtime CPU(4 线程) 推理 + 解码 + NMS
+ *     → 返回扁平 float[]（模型空间坐标）→ :main 按 scale 还原 → Compose Canvas 画框
  */
 @Composable
 fun CameraPreviewScreen(
@@ -99,14 +106,14 @@ private fun DetectionPreview(
         }
     }
 
-    val detector = remember { runCatching { FaceDetector(context) }.getOrNull() }
+    val client = remember { InferClient(context) }
     val latency = remember { LatencyRecorder(64) }
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
     val counter = remember { AtomicInteger(0) }
 
     var faces by remember { mutableStateOf<List<DetectedFace>>(emptyList()) }
     var frameSize by remember { mutableStateOf(IntSize.Zero) }
-    var stats by remember { mutableStateOf("模型加载中…") }
+    var stats by remember { mutableStateOf("绑定 :ai 推理进程…") }
 
     val controller = remember {
         CameraController(
@@ -117,32 +124,40 @@ private fun DetectionPreview(
     }
 
     DisposableEffect(controller) {
+        client.bind()
         controller.start { image ->
-            val det = detector ?: return@start
             // 隔帧检测：相机 30fps，检测 15fps，避免分析线程被长时间占满
             if (counter.incrementAndGet() % 2 != 0) return@start
 
-            val begin = SystemClock.elapsedRealtimeNanos()
+            val prepStart = SystemClock.elapsedRealtimeNanos()
             val bitmap = image.toUprightBitmap()
-            val result = runCatching { det.detect(bitmap) }.getOrElse { emptyList() }
-            val costMs = (SystemClock.elapsedRealtimeNanos() - begin) / 1_000_000
+            val prepared = Preprocessor.letterboxChw(bitmap, InferConfig.DET_INPUT_SIZE)
+            val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
             val imageW = bitmap.width
             val imageH = bitmap.height
             bitmap.recycle()
 
-            latency.record(costMs)
-            val snapshot = latency.snapshot()
-            val approxFps = if (costMs > 0) 1000 / (costMs * 2) else 0
             mainExecutor.execute {
-                faces = result
                 frameSize = IntSize(imageW, imageH)
-                stats = "样本 ${snapshot.count} 次 | 单帧 ${costMs}ms | P50 ${snapshot.p50Ms}ms | " +
-                    "P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | 人脸 ${result.size}"
+            }
+
+            client.submit(prepared, InferConfig.DET_INPUT_SIZE) { reply ->
+                latency.record(reply.roundTripMs.toLong())
+                val snapshot = latency.snapshot()
+                val approxFps = if (reply.roundTripMs > 0f) (1000 / (reply.roundTripMs * 2)).toInt() else 0
+                mainExecutor.execute {
+                    faces = reply.faces
+                    stats = "样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
+                        "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
+                        "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
+                        "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.remotePid} | " +
+                        "丢帧 ${client.droppedCount()}"
+                }
             }
         }
         onDispose {
             controller.stop()
-            detector?.close()
+            client.unbind()
         }
     }
 
@@ -179,8 +194,8 @@ private fun DetectionPreview(
         Text(
             text = stats,
             color = Color(0xFFFFEB3B),
-            fontSize = 10.sp,
-            maxLines = 2,
+            fontSize = 9.sp,
+            maxLines = 4,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()

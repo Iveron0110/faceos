@@ -1,0 +1,110 @@
+package com.swu.ai.faceos.ipc
+
+import android.app.Service
+import android.content.Intent
+import android.os.IBinder
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import com.swu.ai.faceos.infer.DetectedFace
+import com.swu.ai.faceos.infer.FaceDetector
+
+/**
+ * 独立进程内的人脸推理服务（android:process=":ai"）。
+ *
+ * 【操作系统机制落点】
+ *   1. 进程管理：本 Service 跑在 :ai 进程，与 :main 完全隔离的地址空间；
+ *      UI 进程被 GC/后台限制/Activity 重建都不影响推理会话。
+ *   2. 常驻会话：ONNX Runtime 会话在 onCreate 里只建一次，跨多帧复用，
+ *      避免每帧重新 JIT/建图（实测冷启动 ~百 ms 级）。
+ *   3. 线程调度：本进程内只有推理线程（Binder 线程池 + 1 个计算线程），
+ *      不会和 RenderThread 抢同一组大核。
+ *   4. Binder IPC：detect() 由主进程同步调用，数据走一次内核拷贝。
+ */
+class FaceInferService : Service() {
+
+    private var detector: FaceDetector? = null
+    private var loadMs: Long = 0L
+
+    private val stub = object : IFaceInfer.Stub() {
+
+        override fun detect(chwRgb: ByteArray, inputSize: Int): FloatArray {
+            val t0 = SystemClock.elapsedRealtimeNanos()
+
+            // 懒加载：首个请求到来时才建会话（本进程主线程只有 onBind/onCreate，不会卡 UI）
+            val det = ensureDetector() ?: return floatArrayOf(0f, 0f)
+
+            // 数据完整性自检：长度对不上说明 Binder 传输被截断
+            if (chwRgb.size != 3 * inputSize * inputSize) {
+                Log.w(TAG, "帧长度异常 size=${chwRgb.size} expect=${3 * inputSize * inputSize}")
+                return floatArrayOf(0f, 0f)
+            }
+
+            val faces = runCatching { det.detectChw(chwRgb, scale = 1.0f) }
+                .getOrElse {
+                    Log.e(TAG, "推理失败", it)
+                    emptyList()
+                }
+
+            val svcMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+            return pack(svcMs, faces)
+        }
+
+        override fun servicePid(): Int = Process.myPid()
+
+        override fun modelLoadMs(): Long = loadMs
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        Log.i(TAG, "推理服务启动 pid=${Process.myPid()} tid=${Process.myTid()}")
+    }
+
+    override fun onBind(intent: Intent?): IBinder {
+        Log.i(TAG, "onBind 被主进程调用 pid=${Process.myPid()}")
+        return stub
+    }
+
+    @Synchronized
+    private fun ensureDetector(): FaceDetector? {
+        detector?.let { return it }
+        return runCatching {
+            FaceDetector(this).also {
+                detector = it
+                loadMs = it.loadMs
+                Log.i(TAG, "SCRFD 会话就绪，加载耗时 ${loadMs}ms，pid=${Process.myPid()}")
+            }
+        }.getOrElse {
+            Log.e(TAG, "模型加载失败", it)
+            null
+        }
+    }
+
+    override fun onDestroy() {
+        detector?.close()
+        detector = null
+        Log.i(TAG, "推理服务销毁 pid=${Process.myPid()}")
+        super.onDestroy()
+    }
+
+    /** [0]=服务端耗时ms [1]=人脸数，其后每张脸 15 个 float */
+    private fun pack(svcMs: Float, faces: List<DetectedFace>): FloatArray {
+        val out = FloatArray(2 + faces.size * 15)
+        out[0] = svcMs
+        out[1] = faces.size.toFloat()
+        var i = 2
+        for (f in faces) {
+            out[i++] = f.x1
+            out[i++] = f.y1
+            out[i++] = f.x2
+            out[i++] = f.y2
+            out[i++] = f.score
+            for (k in 0 until 10) out[i++] = f.landmarks[k]
+        }
+        return out
+    }
+
+    companion object {
+        private const val TAG = "FaceInferService"
+    }
+}
