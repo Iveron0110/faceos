@@ -1,0 +1,87 @@
+package com.swu.ai.faceos.camera
+
+import android.content.Context
+import android.util.Log
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * 前置摄像头采集控制：Preview 负责显示，ImageAnalysis 负责出帧。
+ *
+ * 【操作系统视角】
+ * - ImageAnalysis 的 analyzer 跑在独立线程（executor），不在 UI 主线程，避免相机帧处理阻塞渲染；
+ * - STRATEGY_KEEP_ONLY_LATEST 是"有界任务队列 + 丢旧帧"策略，等价于生产者-消费者里的容量=1 缓冲区；
+ * - 输出格式设为 RGBA_8888，可直接喂给 ONNX 输入，省掉 YUV→RGB 的逐帧转换（第 7 周优化项）。
+ */
+class CameraController(
+    private val context: Context,
+    private val lifecycleOwner: LifecycleOwner,
+    private val previewView: PreviewView,
+) {
+
+    private var analysisExecutor: ExecutorService? = null
+
+    fun start(onFrame: (ImageProxy) -> Unit = {}) {
+        if (analysisExecutor != null) return
+        val executor = Executors.newSingleThreadExecutor()
+        analysisExecutor = executor
+
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener({
+            val provider = providerFuture.get()
+
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+
+            analysis.setAnalyzer(executor) { imageProxy ->
+                try {
+                    onFrame(imageProxy)
+                } finally {
+                    // 必须关闭，否则缓冲区不回收，相机停止出帧
+                    imageProxy.close()
+                }
+            }
+
+            provider.unbindAll()
+            try {
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_FRONT_CAMERA,
+                    preview,
+                    analysis,
+                )
+                Log.i(TAG, "前置摄像头绑定成功")
+            } catch (e: Exception) {
+                Log.e(TAG, "前置摄像头绑定失败", e)
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    fun stop() {
+        analysisExecutor?.shutdown()
+        analysisExecutor = null
+        try {
+            ProcessCameraProvider.getInstance(context).get().unbindAll()
+        } catch (e: Exception) {
+            Log.e(TAG, "解绑失败", e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "CameraController"
+    }
+}
