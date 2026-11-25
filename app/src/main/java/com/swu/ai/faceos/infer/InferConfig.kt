@@ -25,6 +25,12 @@ object InferConfig {
     const val LIVENESS_INPUT_SIZE = 80
     const val LIVENESS_CROP_SCALE = 2.7f
 
+    /**
+     * 本 ONNX 权重里"真人"的类别下标（离线实测：真脸 logits≈[-3.70,-0.79,4.49]，softmax 第 2 类 0.994）。
+     * 官方仓库是 1，这个导出权重不是 —— UI 与推理必须都用这个常量，别再各写各的。
+     */
+    const val LIVENESS_REAL_INDEX = 2
+
     /** ONNX Runtime CPU EP 线程数 = 大核数 */
     const val INTRA_OP_THREADS = 4
 

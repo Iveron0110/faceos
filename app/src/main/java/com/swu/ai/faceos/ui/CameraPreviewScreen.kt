@@ -7,13 +7,16 @@ import android.graphics.Matrix
 import android.os.Process
 import android.os.SystemClock
 import android.os.Trace
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.ImageProxy
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -42,6 +45,8 @@ import androidx.lifecycle.LifecycleOwner
 import com.swu.ai.faceos.bench.LatencyRecorder
 import com.swu.ai.faceos.camera.CameraController
 import com.swu.ai.faceos.infer.DetectedFace
+import com.swu.ai.faceos.infer.FaceAligner
+import com.swu.ai.faceos.infer.FaceMatcher
 import com.swu.ai.faceos.infer.InferConfig
 import com.swu.ai.faceos.infer.Preprocessor
 import com.swu.ai.faceos.ipc.InferClient
@@ -108,13 +113,28 @@ private fun DetectionPreview(
     }
 
     val client = remember { InferClient(context) }
+    val matcher = remember { FaceMatcher() }
     val latency = remember { LatencyRecorder(64) }
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
     val counter = remember { AtomicInteger(0) }
+    val dbgAlign = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val dbgLive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     var faces by remember { mutableStateOf<List<DetectedFace>>(emptyList()) }
     var frameSize by remember { mutableStateOf(IntSize.Zero) }
     var stats by remember { mutableStateOf("绑定 :ai 推理进程…") }
+    var verify by remember { mutableStateOf("识别：— ｜ 活体：—") }
+    var verifyTs by remember { mutableStateOf(0L) }
+    var nowTick by remember { mutableStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowTick = SystemClock.elapsedRealtime()
+            kotlinx.coroutines.delay(400)
+        }
+    }
+    // 结果保鲜 10 秒：把手机放下来之后文字还在，方便停下来截屏取证
+    val shownVerify =
+        if (nowTick - verifyTs < 10_000L) verify else "识别：未检测到人脸 ｜ 活体：—"
 
     val controller = remember {
         CameraController(
@@ -141,26 +161,89 @@ private fun DetectionPreview(
                 val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
                 val imageW = bitmap.width
                 val imageH = bitmap.height
-                bitmap.recycle()
-                if (prepared == null) return@start
-
-                mainExecutor.execute {
-                    frameSize = IntSize(imageW, imageH)
+                if (prepared == null) {
+                    bitmap.recycle()
+                    return@start
                 }
 
-                client.submit(prepared, InferConfig.DET_INPUT_SIZE) { reply ->
-                    latency.record(reply.roundTripMs.toLong())
-                    val snapshot = latency.snapshot()
-                    val approxFps =
-                        if (reply.roundTripMs > 0f) (1000 / (reply.roundTripMs * 2)).toInt() else 0
-                    mainExecutor.execute {
-                        faces = reply.faces
-                        stats = "样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
-                            "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
-                            "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
-                            "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.remotePid} | " +
-                            "丢帧 ${client.droppedCount()}"
+                // 检测（同步：后面还要拿这张 bitmap 做对齐裁剪）
+                val reply = client.detectSync(prepared, InferConfig.DET_INPUT_SIZE)
+                val face = FaceAligner.largest(reply.faces)
+
+                var recMsg = verify.substringBefore(" ｜")
+                var liveMsg = verify.substringAfter(" ｜")
+                // 没脸时不要把上一次的旧数值留在屏幕上（截图取证会被误读）
+                if (face == null) {
+                    recMsg = ""
+                    liveMsg = ""
+                }
+                // 识别：每 3 次检测（约 6 帧）跑一次，低价值帧不浪费 CPU
+                // 只处理"整张脸都在画面内"的帧：半张脸对不齐模板，建出来的档是垃圾特征
+                val fullyInside = face != null &&
+                    face.x1 > imageW * 0.06f && face.y1 > imageH * 0.06f &&
+                    face.x2 < imageW * 0.94f && face.y2 < imageH * 0.94f &&
+                    (face.x2 - face.x1) > 48f
+                if (face != null && !fullyInside && counter.get() % 6 == 0) {
+                    recMsg = "识别：人脸不完整，请正对镜头"
+                }
+                if (face != null && fullyInside && counter.get() % 6 == 0) {
+                    val aligned = runCatching {
+                        FaceAligner.alignForRecognition(bitmap, face)
+                    }.getOrNull()
+                    if (aligned != null) {
+                        if (dbgAlign.getAndSet(true).not()) dumpPng(context, aligned, "align.png")
+                        val chw = Preprocessor.letterboxChw(aligned, InferConfig.REC_INPUT_SIZE).chw
+                        aligned.recycle()
+                        val emb = client.embedSync(chw, InferConfig.REC_INPUT_SIZE)
+                        val norm = kotlin.math.sqrt(emb.sumOf { (it * it).toDouble() }).toFloat()
+                        Log.i("FaceOS/dbg", "emb norm=$norm head=${emb.take(4)}")
+                        if (norm > 1e-3f) {
+                            if (matcher.enrolledCount() == 0) {
+                                matcher.enroll("ID-1", emb)
+                                recMsg = "识别：已建档 ID-1"
+                            } else {
+                                val (id, sim) = matcher.match(emb)
+                                val pct = (sim.coerceAtLeast(0f) * 100).toInt()
+                                recMsg = if (id != null) "识别：$id 相似度 $pct%"
+                                else "识别：陌生人 $pct%"
+                            }
+                        }
                     }
+                }
+                // 活体：每 2 次检测跑一次
+                if (face != null && counter.get() % 4 == 0) {
+                    val crop = runCatching {
+                        FaceAligner.cropForLiveness(bitmap, face)
+                    }.getOrNull()
+                    if (crop != null) {
+                        if (dbgLive.getAndSet(true).not()) dumpPng(context, crop, "live.png")
+                        val chw = Preprocessor.letterboxChw(crop, InferConfig.LIVENESS_INPUT_SIZE).chw
+                        crop.recycle()
+                        val p = client.livenessSync(chw, InferConfig.LIVENESS_INPUT_SIZE)
+                        Log.i("FaceOS/dbg", "live scores=${p.toList()} face=$face")
+                        val real = p.getOrElse(InferConfig.LIVENESS_REAL_INDEX) { 0f }
+                        liveMsg = "活体：真人置信度 ${(real * 100).toInt()}%"
+                    }
+                }
+
+                bitmap.recycle()
+                latency.record(reply.roundTripMs.toLong())
+                val snapshot = latency.snapshot()
+                val approxFps =
+                    if (reply.roundTripMs > 0f) (1000 / (reply.roundTripMs * 2)).toInt() else 0
+                mainExecutor.execute {
+                    frameSize = IntSize(imageW, imageH)
+                    faces = reply.faces
+                    // 只有真的算出结果才刷新文字；结果保持 10 秒，方便停下来截图取证
+                    if (recMsg.isNotEmpty() || liveMsg.isNotEmpty()) {
+                        verify = "$recMsg ｜ $liveMsg"
+                        verifyTs = SystemClock.elapsedRealtime()
+                    }
+                    stats = "样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
+                        "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
+                        "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
+                        "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.remotePid} | " +
+                        "丢帧 ${client.droppedCount()}"
                 }
             } finally {
                 Trace.endSection()
@@ -206,18 +289,45 @@ private fun DetectionPreview(
             }
         }
 
-        Text(
-            text = stats,
-            color = Color(0xFFFFEB3B),
-            fontSize = 9.sp,
-            maxLines = 4,
+        Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
                 .padding(8.dp)
-                .background(Color(0x99000000))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+        ) {
+            Text(
+                text = stats,
+                color = Color(0xFFFFEB3B),
+                fontSize = 9.sp,
+                maxLines = 4,
+                modifier = Modifier
+                    .background(Color(0x99000000))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+            Text(
+                text = shownVerify,
+                color = Color(0xFF80D8FF),
+                fontSize = 11.sp,
+                maxLines = 2,
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+            Text(
+                text = "重置人脸库（重新建档）",
+                color = Color(0xFFFF8A80),
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .clickable {
+                        matcher.clear()
+                        verify = "识别：人脸库已清空，下一张脸将建档为 ID-1 ｜ 活体：—"
+                    },
+            )
+        }
 
         // 第 3 周：系统状态调试页（进程/线程/CPU/Semaphore 观测）
         SystemStatusPanel(
@@ -230,8 +340,18 @@ private fun DetectionPreview(
     }
 }
 
-/** ImageProxy(RGBA_8888) → 正方向 Bitmap（处理 rowStride 填充与 sensor 旋转） */
-private fun ImageProxy.toUprightBitmap(): Bitmap {
+/** 调试用：把中间图存到应用私有目录（adb 可直接 pull） */
+private fun dumpPng(context: android.content.Context, bmp: Bitmap, name: String) {
+    runCatching {
+        val dir = context.getExternalFilesDir(null) ?: context.filesDir
+        java.io.FileOutputStream(java.io.File(dir, name)).use {
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        Log.i("FaceOS/dbg", "dump ${java.io.File(dir, name).absolutePath} ${bmp.width}x${bmp.height}")
+    }.onFailure { Log.w("FaceOS/dbg", "dump 失败 $name", it) }
+}
+
+/** ImageProxy(RGBA_8888) → 正方向 Bitmap（处理 rowStride 填充与 sensor 旋转） */private fun ImageProxy.toUprightBitmap(): Bitmap {
     val plane = planes[0]
     val pixelStride = plane.pixelStride
     val rowStride = plane.rowStride

@@ -27,3 +27,8 @@ local.properties
 
 # atrace 原始抓取文件（体积极大，结论已转成 png/csv）
 /trace-*.txt
+
+# 抓到本地的所有证据截图（根目录）与原始权重不入库
+/*.png
+/tools/*.pt
+/tools/*.onnx

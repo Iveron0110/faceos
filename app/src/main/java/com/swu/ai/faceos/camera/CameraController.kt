@@ -6,10 +6,13 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import android.util.Size
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -42,9 +45,21 @@ class CameraController(
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
+            // 分析流分辨率：人脸对齐/活体都需要足够的像素（默认 640×480 下脸只有 120px，
+            // 翻拍到 80×80 后屏幕摩尔纹全丢，活体模型就分不出真人和屏幕照片）
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(1280, 960),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                    )
+                )
+                .build()
+
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setResolutionSelector(resolutionSelector)
                 .build()
 
             analysis.setAnalyzer(executor) { imageProxy ->

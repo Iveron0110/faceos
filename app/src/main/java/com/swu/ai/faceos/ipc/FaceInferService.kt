@@ -9,6 +9,8 @@ import android.os.Trace
 import android.util.Log
 import com.swu.ai.faceos.infer.DetectedFace
 import com.swu.ai.faceos.infer.FaceDetector
+import com.swu.ai.faceos.infer.FaceLiveness
+import com.swu.ai.faceos.infer.FaceRecognizer
 
 /**
  * 独立进程内的人脸推理服务（android:process=":ai"）。
@@ -25,6 +27,8 @@ import com.swu.ai.faceos.infer.FaceDetector
 class FaceInferService : Service() {
 
     private var detector: FaceDetector? = null
+    private var recognizer: FaceRecognizer? = null
+    private var liveness: FaceLiveness? = null
     private var loadMs: Long = 0L
 
     private val stub = object : IFaceInfer.Stub() {
@@ -50,6 +54,32 @@ class FaceInferService : Service() {
 
                 val svcMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
                 return pack(svcMs, faces)
+            } finally {
+                Trace.endSection()
+            }
+        }
+
+        override fun embed(chwRgb: ByteArray, inputSize: Int): FloatArray {
+            Trace.beginSection("FaceOS/infer-embed")
+            try {
+                val rec = ensureRecognizer() ?: return FloatArray(512)
+                return runCatching { rec.embed(chwRgb) }.getOrElse {
+                    Log.e(TAG, "识别失败", it)
+                    FloatArray(512)
+                }
+            } finally {
+                Trace.endSection()
+            }
+        }
+
+        override fun liveness(chwRgb: ByteArray, inputSize: Int): FloatArray {
+            Trace.beginSection("FaceOS/infer-liveness")
+            try {
+                val live = ensureLiveness() ?: return FloatArray(3)
+                return runCatching { live.scores(chwRgb) }.getOrElse {
+                    Log.e(TAG, "活体失败", it)
+                    FloatArray(3)
+                }
             } finally {
                 Trace.endSection()
             }
@@ -92,9 +122,41 @@ class FaceInferService : Service() {
         }
     }
 
+    @Synchronized
+    private fun ensureRecognizer(): FaceRecognizer? {
+        recognizer?.let { return it }
+        return runCatching {
+            FaceRecognizer(this).also {
+                recognizer = it
+                Log.i(TAG, "EdgeFace 会话就绪，加载 ${it.loadMs}ms")
+            }
+        }.getOrElse {
+            Log.e(TAG, "EdgeFace 加载失败", it)
+            null
+        }
+    }
+
+    @Synchronized
+    private fun ensureLiveness(): FaceLiveness? {
+        liveness?.let { return it }
+        return runCatching {
+            FaceLiveness(this).also {
+                liveness = it
+                Log.i(TAG, "MiniFASNet 会话就绪，加载 ${it.loadMs}ms")
+            }
+        }.getOrElse {
+            Log.e(TAG, "MiniFASNet 加载失败", it)
+            null
+        }
+    }
+
     override fun onDestroy() {
         detector?.close()
+        recognizer?.close()
+        liveness?.close()
         detector = null
+        recognizer = null
+        liveness = null
         Log.i(TAG, "推理服务销毁 pid=${Process.myPid()}")
         super.onDestroy()
     }

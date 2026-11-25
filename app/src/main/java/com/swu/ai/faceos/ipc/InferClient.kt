@@ -114,6 +114,58 @@ class InferClient(
         }
     }
 
+    /**
+     * 同步检测（在调用线程上阻塞 Binder）。用于"检测→对齐→识别"这种必须按顺序走的流程：
+     * 异步回调会把 bitmap 的生命周期搞乱，这里宁可直接等。
+     */
+    fun detectSync(frame: PreparedFrame, inputSize: Int): InferReply {
+        val p = proxy ?: return InferReply(emptyList(), 0f, 0f)
+        if (!gate.tryEnter()) {
+            gate.onDrop()
+            return InferReply(emptyList(), 0f, 0f)
+        }
+        val t0 = SystemClock.elapsedRealtimeNanos()
+        return try {
+            Trace.beginSection("FaceOS/binder-call")
+            val raw = p.detect(frame.chw, inputSize)
+            Trace.endSection()
+            parse(raw, frame.scale, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Binder 检测失败", t)
+            InferReply(emptyList(), 0f, 0f)
+        } finally {
+            gate.exit()
+        }
+    }
+
+    /** 同步识别：返回 512 维嵌入（未归一化） */
+    fun embedSync(chw: ByteArray, inputSize: Int): FloatArray {
+        val p = proxy ?: return FloatArray(512)
+        return try {
+            Trace.beginSection("FaceOS/binder-embed")
+            p.embed(chw, inputSize)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Binder 识别失败", t)
+            FloatArray(512)
+        } finally {
+            Trace.endSection()
+        }
+    }
+
+    /** 同步活体：返回 3 类概率 */
+    fun livenessSync(chw: ByteArray, inputSize: Int): FloatArray {
+        val p = proxy ?: return FloatArray(3)
+        return try {
+            Trace.beginSection("FaceOS/binder-liveness")
+            p.liveness(chw, inputSize)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Binder 活体失败", t)
+            FloatArray(3)
+        } finally {
+            Trace.endSection()
+        }
+    }
+
     fun droppedCount(): Int = gate.droppedCount()
 
     fun availablePermits(): Int = gate.availablePermits()
