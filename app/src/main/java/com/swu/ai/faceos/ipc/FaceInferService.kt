@@ -58,6 +58,13 @@ class FaceInferService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.i(TAG, "推理服务启动 pid=${Process.myPid()} tid=${Process.myTid()}")
+        // 预热：在一个具名线程里建会话，让 ONNX Runtime 的 intra-op 线程池继承这个线程名
+        // （Linux 的 comm 只能继承创建者名字；若在 Binder 线程里建会话，worker 全叫 binder:xxx_n，调试页里看不出是谁）
+        Thread({
+            // 注意：Thread.setPriority 只接受 1..10，Linux 的 -4 必须用 Process.setThreadPriority
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            ensureDetector()
+        }, "infer-warmup").start()
     }
 
     override fun onBind(intent: Intent?): IBinder {

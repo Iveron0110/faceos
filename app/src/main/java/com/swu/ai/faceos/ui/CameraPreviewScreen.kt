@@ -203,6 +203,15 @@ private fun DetectionPreview(
                 .background(Color(0x99000000))
                 .padding(horizontal = 8.dp, vertical = 4.dp),
         )
+
+        // 第 3 周：系统状态调试页（进程/线程/CPU/Semaphore 观测）
+        SystemStatusPanel(
+            mainPid = Process.myPid(),
+            aiPid = client.remotePid,
+            availablePermits = { client.availablePermits() },
+            droppedFrames = { client.droppedCount() },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
     }
 }
 
