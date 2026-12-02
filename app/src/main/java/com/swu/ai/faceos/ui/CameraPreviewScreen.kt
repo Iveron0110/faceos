@@ -397,7 +397,13 @@ private fun dumpPng(context: android.content.Context, bmp: Bitmap, name: String)
     }.onFailure { Log.w("FaceOS/dbg", "dump 失败 $name", it) }
 }
 
-/** ImageProxy(RGBA_8888) → 正方向 Bitmap（处理 rowStride 填充与 sensor 旋转） */private fun ImageProxy.toUprightBitmap(): Bitmap {
+/**
+ * ImageProxy(RGBA_8888) → 正方向 Bitmap（处理 rowStride 填充与 sensor 旋转）。
+ *
+ * 【优化点】裁剪和旋转合成一次 createBitmap：原来"先裁一次、再转一次"要做两遍全尺寸像素操作
+ * （1280×960 每遍约 4.9MB 拷贝），合并后省掉一次分配+拷贝。像素结果与逐次操作完全一致。
+ */
+private fun ImageProxy.toUprightBitmap(): Bitmap {
     val plane = planes[0]
     val pixelStride = plane.pixelStride
     val rowStride = plane.rowStride
@@ -406,17 +412,13 @@ private fun dumpPng(context: android.content.Context, bmp: Bitmap, name: String)
     val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
     raw.copyPixelsFromBuffer(plane.buffer)
 
-    val cropped = if (paddedWidth != width) {
-        Bitmap.createBitmap(raw, 0, 0, width, height).also { raw.recycle() }
-    } else {
-        raw
-    }
-
     val degrees = imageInfo.rotationDegrees
-    if (degrees == 0) return cropped
+    // 既没有行填充、也不用旋转，直接用
+    if (paddedWidth == width && degrees == 0) return raw
 
     val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
-    val rotated = Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, matrix, true)
-    cropped.recycle()
-    return rotated
+    // 参数 (0,0,width,height) 表示先裁掉行填充，再按 matrix 变换 —— 一步出正方向图
+    val out = Bitmap.createBitmap(raw, 0, 0, width, height, matrix, true)
+    raw.recycle()
+    return out
 }

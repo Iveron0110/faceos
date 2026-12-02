@@ -72,7 +72,8 @@ fun SystemStatusPanel(
                     val pct = if (threadBase > 0) t.cpuTicks * 100.0 / threadBase else 0.0
                     appendLine("  · ${t.name} tid ${t.tid}  占本进程 ${"%.0f".format(pct)}%")
                 }
-                append("Semaphore 剩余许可 ${availablePermits()}  丢帧 ${droppedFrames()}")
+                val permits = availablePermits()
+                append("Semaphore 剩余许可 ${if (permits < 0) "不限" else permits.toString()}  丢帧 ${droppedFrames()}")
             }
             delay(1000)
         }

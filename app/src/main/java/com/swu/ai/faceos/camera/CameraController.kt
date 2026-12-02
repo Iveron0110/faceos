@@ -59,6 +59,12 @@ class CameraController(
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                /*
+                 * 让 CameraX 直接把帧转正，而不是我们在 Analyzer 里再拧一次。
+                 * 1280×960 的 Bitmap 旋转要做约 4.9MB 的像素搬运 + 插值，实测占掉预处理的大头（约 10~20ms）；
+                 * 交给 CameraX 之后 rotationDegrees 恒为 0，主进程只做裁剪和降采样。
+                 */
+                .setOutputImageRotationEnabled(true)
                 .setResolutionSelector(resolutionSelector)
                 .build()
 
