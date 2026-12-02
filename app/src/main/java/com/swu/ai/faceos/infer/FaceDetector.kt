@@ -34,6 +34,7 @@ data class DetectedFace(
 class FaceDetector(
     context: Context,
     private val inputSize: Int = InferConfig.DET_INPUT_SIZE,
+    private val cfg: EngineConfig = EngineSettings.load(context),
 ) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
@@ -43,15 +44,16 @@ class FaceDetector(
     /** 模型加载耗时（ms），用于证明"会话常驻"的收益 */
     val loadMs: Long
 
+    /** 实际生效的执行后端（NNAPI 申请失败会回落 CPU，要如实报告，不能假装用了 NNAPI） */
+    var actualProvider: String = "CPU"
+        private set
+
     init {
         val t0 = System.nanoTime()
-        val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(InferConfig.INTRA_OP_THREADS)
-            setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        }
-        val modelBytes = context.assets.open(InferConfig.MODEL_DET).readBytes()
-        session = env.createSession(modelBytes, options)
+        val modelBytes = context.assets.open(cfg.detModelPath()).readBytes()
+        val (s, provider) = createSession(env, modelBytes, cfg)
+        session = s
+        actualProvider = provider
         inputName = session.inputNames.first()
         loadMs = (System.nanoTime() - t0) / 1_000_000
     }

@@ -10,7 +10,9 @@ import android.util.Log
 import com.swu.ai.faceos.infer.DetectedFace
 import com.swu.ai.faceos.infer.FaceDetector
 import com.swu.ai.faceos.infer.FaceLiveness
+import com.swu.ai.faceos.infer.EngineSettings
 import com.swu.ai.faceos.infer.FaceRecognizer
+import com.swu.ai.faceos.infer.InferConfig
 
 /**
  * 独立进程内的人脸推理服务（android:process=":ai"）。
@@ -25,6 +27,9 @@ import com.swu.ai.faceos.infer.FaceRecognizer
  *   4. Binder IPC：detect() 由主进程同步调用，数据走一次内核拷贝。
  */
 class FaceInferService : Service() {
+
+    /** 服务自己读一次配置：主进程和 :ai 进程各自打开同一个 SharedPreferences 文件 */
+    private val cfg by lazy { EngineSettings.load(this) }
 
     private var detector: FaceDetector? = null
     private var recognizer: FaceRecognizer? = null
@@ -88,6 +93,8 @@ class FaceInferService : Service() {
         override fun servicePid(): Int = Process.myPid()
 
         override fun modelLoadMs(): Long = loadMs
+
+        override fun provider(): String = detector?.actualProvider ?: "未加载"
     }
 
     override fun onCreate() {
@@ -111,7 +118,7 @@ class FaceInferService : Service() {
     private fun ensureDetector(): FaceDetector? {
         detector?.let { return it }
         return runCatching {
-            FaceDetector(this).also {
+            FaceDetector(this, cfg.detInputSize, cfg).also {
                 detector = it
                 loadMs = it.loadMs
                 Log.i(TAG, "SCRFD 会话就绪，加载耗时 ${loadMs}ms，pid=${Process.myPid()}")
@@ -126,7 +133,7 @@ class FaceInferService : Service() {
     private fun ensureRecognizer(): FaceRecognizer? {
         recognizer?.let { return it }
         return runCatching {
-            FaceRecognizer(this).also {
+            FaceRecognizer(this, InferConfig.REC_INPUT_SIZE, cfg).also {
                 recognizer = it
                 Log.i(TAG, "EdgeFace 会话就绪，加载 ${it.loadMs}ms")
             }
@@ -140,7 +147,7 @@ class FaceInferService : Service() {
     private fun ensureLiveness(): FaceLiveness? {
         liveness?.let { return it }
         return runCatching {
-            FaceLiveness(this).also {
+            FaceLiveness(this, InferConfig.LIVENESS_INPUT_SIZE, cfg).also {
                 liveness = it
                 Log.i(TAG, "MiniFASNet 会话就绪，加载 ${it.loadMs}ms")
             }

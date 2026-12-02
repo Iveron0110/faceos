@@ -18,12 +18,15 @@ import kotlin.math.exp
 class FaceLiveness(
     context: Context,
     private val inputSize: Int = InferConfig.LIVENESS_INPUT_SIZE,
+    private val cfg: EngineConfig = EngineSettings.load(context),
 ) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession
     private val inputName: String
     val loadMs: Long
+    var actualProvider: String = "CPU"
+        private set
 
     /**
      * "真人"的类别下标。
@@ -38,12 +41,9 @@ class FaceLiveness(
 
     init {
         val t0 = System.nanoTime()
-        val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(2)
-            setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        }
-        session = env.createSession(context.assets.open(InferConfig.MODEL_LIVENESS).readBytes(), options)
+        val (s, provider) = createSession(env, context.assets.open(cfg.livenessModelPath()).readBytes(), cfg)
+        session = s
+        actualProvider = provider
         inputName = session.inputNames.first()
         loadMs = (System.nanoTime() - t0) / 1_000_000
     }

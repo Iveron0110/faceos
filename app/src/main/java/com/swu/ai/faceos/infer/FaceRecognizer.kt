@@ -19,21 +19,21 @@ import java.nio.FloatBuffer
 class FaceRecognizer(
     context: Context,
     private val inputSize: Int = InferConfig.REC_INPUT_SIZE,
+    private val cfg: EngineConfig = EngineSettings.load(context),
 ) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession
     private val inputName: String
     val loadMs: Long
+    var actualProvider: String = "CPU"
+        private set
 
     init {
         val t0 = System.nanoTime()
-        val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(InferConfig.INTRA_OP_THREADS)
-            setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        }
-        session = env.createSession(context.assets.open(InferConfig.MODEL_REC).readBytes(), options)
+        val (s, provider) = createSession(env, context.assets.open(cfg.recModelPath()).readBytes(), cfg)
+        session = s
+        actualProvider = provider
         inputName = session.inputNames.first()
         loadMs = (System.nanoTime() - t0) / 1_000_000
     }

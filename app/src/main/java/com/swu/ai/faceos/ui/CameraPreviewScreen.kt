@@ -49,7 +49,11 @@ import com.swu.ai.faceos.infer.FaceAligner
 import com.swu.ai.faceos.infer.FaceMatcher
 import com.swu.ai.faceos.infer.InferConfig
 import com.swu.ai.faceos.infer.Preprocessor
-import com.swu.ai.faceos.ipc.InferClient
+import com.swu.ai.faceos.infer.EngineConfig
+import com.swu.ai.faceos.infer.EngineSettings
+import com.swu.ai.faceos.ipc.IInferEngine
+import com.swu.ai.faceos.ipc.LocalEngine
+import com.swu.ai.faceos.ipc.RemoteEngine
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
@@ -112,7 +116,11 @@ private fun DetectionPreview(
         }
     }
 
-    val client = remember { InferClient(context) }
+    // 部署形态由配置决定：单进程直调 or 双进程 Binder（第 7 周"进程与 IPC"对照的两组配置）
+    val cfg = remember { EngineSettings.load(context) }
+    val client = remember<IInferEngine> {
+        if (cfg.singleProcess) LocalEngine(context, cfg) else RemoteEngine(context, cfg)
+    }
     // 人脸库落盘到应用私有目录：重启 App / 进程被回收都能恢复，且全程不出设备
     val matcher = remember {
         FaceMatcher(storeFile = java.io.File(context.filesDir, "facebank.bin"))
@@ -133,6 +141,12 @@ private fun DetectionPreview(
     LaunchedEffect(Unit) {
         while (true) {
             nowTick = SystemClock.elapsedRealtime()
+            // 推理引擎未就绪时（典型场景：手动杀掉 :ai 进程），界面要明确告诉用户正在自愈，
+            // 而不是留着上一帧的数字让人误判
+            if (!client.ready) {
+                val why = (client as? RemoteEngine)?.lastError ?: "模型加载中"
+                stats = "${client.modeName} · ${cfg.tag()} | 推理服务未就绪（$why），正在重连…"
+            }
             kotlinx.coroutines.delay(400)
         }
     }
@@ -154,17 +168,17 @@ private fun DetectionPreview(
     }
 
     DisposableEffect(controller) {
-        client.bind()
+        client.start()
         controller.start { image ->
             // 隔帧检测：相机 30fps，检测 15fps，避免分析线程被长时间占满
-            if (counter.incrementAndGet() % 2 != 0) return@start
+            if (counter.incrementAndGet() % cfg.detectEvery.coerceAtLeast(1) != 0) return@start
             Trace.beginSection("FaceOS/cam-frame")
             try {
                 val prepStart = SystemClock.elapsedRealtimeNanos()
                 val bitmap = image.toUprightBitmap()
                 Trace.beginSection("FaceOS/preprocess")
                 val prepared = runCatching {
-                    Preprocessor.letterboxChw(bitmap, InferConfig.DET_INPUT_SIZE)
+                    Preprocessor.letterboxChw(bitmap, cfg.detInputSize)
                 }.getOrNull()
                 Trace.endSection()
                 val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
@@ -176,7 +190,7 @@ private fun DetectionPreview(
                 }
 
                 // 检测（同步：后面还要拿这张 bitmap 做对齐裁剪）
-                val reply = client.detectSync(prepared, InferConfig.DET_INPUT_SIZE)
+                val reply = client.detect(prepared.chw, cfg.detInputSize, prepared.scale)
                 val face = FaceAligner.largest(reply.faces)
 
                 var recMsg = verify.substringBefore(" ｜")
@@ -203,7 +217,7 @@ private fun DetectionPreview(
                         if (dbgAlign.getAndSet(true).not()) dumpPng(context, aligned, "align.png")
                         val chw = Preprocessor.letterboxChw(aligned, InferConfig.REC_INPUT_SIZE).chw
                         aligned.recycle()
-                        val emb = client.embedSync(chw, InferConfig.REC_INPUT_SIZE)
+                        val emb = client.embed(chw, InferConfig.REC_INPUT_SIZE)
                         val norm = kotlin.math.sqrt(emb.sumOf { (it * it).toDouble() }).toFloat()
                         Log.i("FaceOS/dbg", "emb norm=$norm head=${emb.take(4)}")
                         if (norm > 1e-3f) {
@@ -229,7 +243,7 @@ private fun DetectionPreview(
                         if (dbgLive.getAndSet(true).not()) dumpPng(context, crop, "live.png")
                         val chw = Preprocessor.letterboxChw(crop, InferConfig.LIVENESS_INPUT_SIZE).chw
                         crop.recycle()
-                        val p = client.livenessSync(chw, InferConfig.LIVENESS_INPUT_SIZE)
+                        val p = client.liveness(chw, InferConfig.LIVENESS_INPUT_SIZE)
                         Log.i("FaceOS/dbg", "live scores=${p.toList()} face=$face")
                         val real = p.getOrElse(InferConfig.LIVENESS_REAL_INDEX) { 0f }
                         liveMsg = "活体：真人置信度 ${(real * 100).toInt()}%"
@@ -249,10 +263,10 @@ private fun DetectionPreview(
                         verify = "$recMsg ｜ $liveMsg"
                         verifyTs = SystemClock.elapsedRealtime()
                     }
-                    stats = "样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
+                    stats = "${client.modeName} · ${cfg.tag()} | 样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
                         "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
                         "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
-                        "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.remotePid} | " +
+                        "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.enginePid} | " +
                         "丢帧 ${client.droppedCount()}"
                 }
             } finally {
@@ -261,7 +275,7 @@ private fun DetectionPreview(
         }
         onDispose {
             controller.stop()
-            client.unbind()
+            client.release()
         }
     }
 
@@ -344,7 +358,7 @@ private fun DetectionPreview(
         // 第 3 周：系统状态调试页（进程/线程/CPU/Semaphore 观测）
         SystemStatusPanel(
             mainPid = Process.myPid(),
-            aiPid = client.remotePid,
+            aiPid = client.enginePid,
             availablePermits = { client.availablePermits() },
             droppedFrames = { client.droppedCount() },
             modifier = Modifier.align(Alignment.BottomCenter),

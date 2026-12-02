@@ -29,4 +29,11 @@ interface IFaceInfer {
 
     /** 三个模型的加载耗时（ms），0 表示尚未加载 */
     long modelLoadMs();
+
+    /**
+     * 检测会话实际生效的执行后端："CPU" / "NNAPI"。
+     * 必须由服务自己上报，而不是主进程猜 —— NNAPI 在算子不支持时会静默回落到 CPU，
+     * 报告里写"已启用 NNAPI 加速"必须有这个字段作证。
+     */
+    String provider();
 }
