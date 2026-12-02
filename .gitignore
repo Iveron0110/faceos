@@ -32,3 +32,8 @@ local.properties
 /*.png
 /tools/*.pt
 /tools/*.onnx
+
+# 真机抓图目录（cap、cap2、cap3…）只用于本地取证，不入库
+/cap*/
+/cap*/*.png
+/cap*/*.bin

@@ -113,7 +113,10 @@ private fun DetectionPreview(
     }
 
     val client = remember { InferClient(context) }
-    val matcher = remember { FaceMatcher() }
+    // 人脸库落盘到应用私有目录：重启 App / 进程被回收都能恢复，且全程不出设备
+    val matcher = remember {
+        FaceMatcher(storeFile = java.io.File(context.filesDir, "facebank.bin"))
+    }
     val latency = remember { LatencyRecorder(64) }
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
     val counter = remember { AtomicInteger(0) }
@@ -125,6 +128,7 @@ private fun DetectionPreview(
     var stats by remember { mutableStateOf("绑定 :ai 推理进程…") }
     var verify by remember { mutableStateOf("识别：— ｜ 活体：—") }
     var verifyTs by remember { mutableStateOf(0L) }
+    var bankCount by remember { mutableStateOf(matcher.enrolledCount()) }
     var nowTick by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -132,9 +136,14 @@ private fun DetectionPreview(
             kotlinx.coroutines.delay(400)
         }
     }
-    // 结果保鲜 10 秒：把手机放下来之后文字还在，方便停下来截屏取证
-    val shownVerify =
-        if (nowTick - verifyTs < 10_000L) verify else "识别：未检测到人脸 ｜ 活体：—"
+    // 结果保鲜：算出来的数值保留 60 秒，方便"举手机 3 秒后放下"再截屏取证；
+    // 超过 3 秒没刷新会标注"（最近一次）"，避免把旧值当成当前帧的结论
+    val ageMs = nowTick - verifyTs
+    val shownVerify = when {
+        ageMs < 3_000L -> verify
+        ageMs < 60_000L && verifyTs > 0L -> "$verify（最近一次）"
+        else -> "识别：未检测到人脸 ｜ 活体：—"
+    }
 
     val controller = remember {
         CameraController(
@@ -200,7 +209,8 @@ private fun DetectionPreview(
                         if (norm > 1e-3f) {
                             if (matcher.enrolledCount() == 0) {
                                 matcher.enroll("ID-1", emb)
-                                recMsg = "识别：已建档 ID-1"
+                                bankCount = matcher.enrolledCount()
+                                recMsg = "识别：已建档 ID-1（本地保存）"
                             } else {
                                 val (id, sim) = matcher.match(emb)
                                 val pct = (sim.coerceAtLeast(0f) * 100).toInt()
@@ -315,7 +325,7 @@ private fun DetectionPreview(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Text(
-                text = "重置人脸库（重新建档）",
+                text = "重置人脸库（当前 ${bankCount} 人，本地保存）",
                 color = Color(0xFFFF8A80),
                 fontSize = 10.sp,
                 modifier = Modifier
@@ -324,6 +334,8 @@ private fun DetectionPreview(
                     .padding(horizontal = 8.dp, vertical = 5.dp)
                     .clickable {
                         matcher.clear()
+                        bankCount = 0
+                        verifyTs = 0L
                         verify = "识别：人脸库已清空，下一张脸将建档为 ID-1 ｜ 活体：—"
                     },
             )
