@@ -36,10 +36,17 @@ class MainActivity : ComponentActivity() {
         // 非基准启动如果带了 cfg，说明是相机演示要切换部署形态：落盘后本次生效
         cfgStr?.let { EngineSettings.save(this, EngineSettings.parse(it)) }
 
+        // 故障注入：--ei crashai 6000 表示"绑定就绪 6 秒后让 :ai 进程自杀"，
+        // 用来给"异常恢复"留证据（截图/日志），不需要人去点屏幕
+        val crashAi = intent?.getIntExtra("crashai", -1) ?: -1
+
         setContent {
             FaceOSTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) {
-                    CameraPreviewScreen(lifecycleOwner = this@MainActivity)
+                    CameraPreviewScreen(
+                        lifecycleOwner = this@MainActivity,
+                        crashAiAfterMs = crashAi.toLong(),
+                    )
                 }
             }
         }

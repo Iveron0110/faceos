@@ -37,3 +37,7 @@ local.properties
 /cap*/
 /cap*/*.png
 /cap*/*.bin
+
+# 基准批量跑批的逐次明细（体量大、可由 bench_summary.csv 复现），只入库汇总表
+/bench/bench_*_12*.csv
+

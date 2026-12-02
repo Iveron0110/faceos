@@ -71,6 +71,7 @@ import kotlin.math.min
 fun CameraPreviewScreen(
     lifecycleOwner: LifecycleOwner,
     modifier: Modifier = Modifier,
+    crashAiAfterMs: Long = -1L,
 ) {
     val context = LocalContext.current
 
@@ -91,7 +92,11 @@ fun CameraPreviewScreen(
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (granted) {
-            DetectionPreview(lifecycleOwner = lifecycleOwner, modifier = Modifier.fillMaxSize())
+            DetectionPreview(
+                lifecycleOwner = lifecycleOwner,
+                modifier = Modifier.fillMaxSize(),
+                crashAiAfterMs = crashAiAfterMs,
+            )
         } else {
             Text(
                 text = "需要相机权限才能进行人脸检测",
@@ -105,6 +110,7 @@ fun CameraPreviewScreen(
 private fun DetectionPreview(
     lifecycleOwner: LifecycleOwner,
     modifier: Modifier = Modifier,
+    crashAiAfterMs: Long = -1L,
 ) {
     val context = LocalContext.current
 
@@ -150,6 +156,20 @@ private fun DetectionPreview(
             kotlinx.coroutines.delay(400)
         }
     }
+    // 故障注入（答辩演示用）：等绑定就绪后再等 N 毫秒，让 :ai 进程自杀，
+    // 观察主进程能否在 300ms 内发现连接失效并自动重连
+    LaunchedEffect(crashAiAfterMs) {
+        if (crashAiAfterMs <= 0L) return@LaunchedEffect
+        var waited = 0L
+        while (!client.ready && waited < 20_000L) {
+            kotlinx.coroutines.delay(200)
+            waited += 200
+        }
+        kotlinx.coroutines.delay(crashAiAfterMs)
+        Log.i("FaceOS/CrashTest", "注入 :ai 崩溃，注入前 aiPid=${client.enginePid}")
+        client.crashForTest()
+    }
+
     // 结果保鲜：算出来的数值保留 60 秒，方便"举手机 3 秒后放下"再截屏取证；
     // 超过 3 秒没刷新会标注"（最近一次）"，避免把旧值当成当前帧的结论
     val ageMs = nowTick - verifyTs

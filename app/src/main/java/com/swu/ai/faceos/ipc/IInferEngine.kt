@@ -47,6 +47,9 @@ interface IInferEngine {
 
     fun droppedCount(): Int
     fun availablePermits(): Int
+
+    /** 故障注入：让 :ai 进程自杀（单进程模式无操作）。默认空实现，只有双进程有意义。 */
+    fun crashForTest() {}
 }
 
 /** 双进程：Binder 调 :ai 进程的 FaceInferService，并要求断连后自动重连。 */
@@ -79,9 +82,13 @@ class RemoteEngine(
     override var enginePid: Int = 0
         private set
 
-    @Volatile
-    override var modelLoadMs: Long = 0L
-        private set
+    /**
+     * 模型加载耗时必须是"现查"而不是 bind 时缓存：
+     * 服务端是懒加载（第一次请求才建会话），bind 那一刻它还是 0。
+     * 之前缓存成字段导致 CSV 里这一列永远是 0，等于丢掉了一个关键指标。
+     */
+    override val modelLoadMs: Long
+        get() = runCatching { proxy?.modelLoadMs() ?: 0L }.getOrDefault(0L)
 
     /** 给 UI 看的最后一次故障原因（断连/超时/序列化失败） */
     @Volatile
@@ -102,10 +109,12 @@ class RemoteEngine(
             ready = proxy != null
             runCatching {
                 enginePid = proxy?.servicePid() ?: 0
-                modelLoadMs = proxy?.modelLoadMs() ?: 0L
-            }.onFailure { Log.w(TAG, "读取服务信息失败", it) }
+                // 配置必须由主进程下发：两个进程各自读 SharedPreferences 会不同步，
+                // 现象就是"界面已经切到 640，服务端还在用 320 的会话，直接判长度非法返回空"
+                proxy?.configure(cfg.tag())
+            }.onFailure { Log.w(TAG, "下发配置/读取服务信息失败", it) }
             lastError = null
-            Log.i(TAG, "已绑定 :ai 推理进程 pid=$enginePid（第 ${reconnectCount} 次重连）")
+            Log.i(TAG, "已绑定 :ai 推理进程 pid=$enginePid 配置=${cfg.tag()}（第 ${reconnectCount} 次重连）")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -217,6 +226,11 @@ class RemoteEngine(
 
     override fun droppedCount(): Int = gate.droppedCount()
     override fun availablePermits(): Int = gate.availablePermits()
+
+    override fun crashForTest() {
+        Log.i(TAG, "请求 :ai 进程注入崩溃 pid=$enginePid")
+        runCatching { proxy?.crashForTest() }
+    }
 
     private fun parse(raw: FloatArray?, scale: Float, roundTripMs: Float): InferReply {
         if (raw == null || raw.size < 2) return InferReply(emptyList(), 0f, roundTripMs)

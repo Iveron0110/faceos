@@ -10,6 +10,7 @@ import android.util.Log
 import com.swu.ai.faceos.infer.DetectedFace
 import com.swu.ai.faceos.infer.FaceDetector
 import com.swu.ai.faceos.infer.FaceLiveness
+import com.swu.ai.faceos.infer.EngineConfig
 import com.swu.ai.faceos.infer.EngineSettings
 import com.swu.ai.faceos.infer.FaceRecognizer
 import com.swu.ai.faceos.infer.InferConfig
@@ -28,8 +29,16 @@ import com.swu.ai.faceos.infer.InferConfig
  */
 class FaceInferService : Service() {
 
-    /** 服务自己读一次配置：主进程和 :ai 进程各自打开同一个 SharedPreferences 文件 */
-    private val cfg by lazy { EngineSettings.load(this) }
+    /**
+     * 本次运行的推理配置。**只能由主进程通过 [IFaceInfer.configure] 下发**，
+     * 不能在本进程读 SharedPreferences —— 跨进程缓存不同步，会导致"主进程切了配置、服务端还在用旧的"。
+     * 初始值只作为 configure 到来之前的兜底。
+     */
+    @Volatile
+    private var cfg = EngineConfig()
+
+    @Volatile
+    private var detSizeInUse = 0
 
     private var detector: FaceDetector? = null
     private var recognizer: FaceRecognizer? = null
@@ -38,18 +47,38 @@ class FaceInferService : Service() {
 
     private val stub = object : IFaceInfer.Stub() {
 
+        override fun configure(cfg: String) {
+            val parsed = EngineSettings.parse(cfg)
+            val changed = parsed != this@FaceInferService.cfg
+            this@FaceInferService.cfg = parsed
+            Log.i(TAG, "收到配置 $cfg (changed=$changed) pid=${Process.myPid()}")
+            // 配置变了就丢掉旧会话，下次请求按新配置重建；否则等于白改
+            if (changed) {
+                runCatching { detector?.close(); recognizer?.close(); liveness?.close() }
+                detector = null
+                recognizer = null
+                liveness = null
+                detSizeInUse = 0
+                // 仍然用具名线程预热：Linux 的线程名由创建者继承，
+                // 若在 Binder 线程里建模，ORT 的 worker 全叫 binder:xxx_n，调试页里就分不清是谁在算
+                Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                    ensureDetector(parsed.detInputSize)
+                }, "infer-warmup").start()
+            }
+        }
+
         override fun detect(chwRgb: ByteArray, inputSize: Int): FloatArray {
             val t0 = SystemClock.elapsedRealtimeNanos()
             Trace.beginSection("FaceOS/infer-service")
             try {
-                // 懒加载：首个请求到来时才建会话（本进程主线程只有 onBind/onCreate，不会卡 UI）
-                val det = ensureDetector() ?: return floatArrayOf(0f, 0f)
-
-                // 数据完整性自检：长度对不上说明 Binder 传输被截断
+                // 数据完整性自检放在建模之前：长度对不上就是调用方和服务端尺寸不一致，
+                // 早点报出来比"悄悄返回 0 张脸"好排查得多
                 if (chwRgb.size != 3 * inputSize * inputSize) {
-                    Log.w(TAG, "帧长度异常 size=${chwRgb.size} expect=${3 * inputSize * inputSize}")
+                    Log.w(TAG, "帧长度异常 size=${chwRgb.size} expect=${3 * inputSize * inputSize} detSizeInUse=$detSizeInUse")
                     return floatArrayOf(0f, 0f)
                 }
+                val det = ensureDetector(inputSize) ?: return floatArrayOf(0f, 0f)
 
                 val faces = runCatching { det.detectChw(chwRgb, scale = 1.0f) }
                     .getOrElse {
@@ -90,6 +119,11 @@ class FaceInferService : Service() {
             }
         }
 
+        override fun crashForTest() {
+            Log.i(TAG, "故障注入：模拟 :ai 进程被低内存杀手回收 pid=${Process.myPid()}")
+            Process.killProcess(Process.myPid())
+        }
+
         override fun servicePid(): Int = Process.myPid()
 
         override fun modelLoadMs(): Long = loadMs
@@ -100,13 +134,8 @@ class FaceInferService : Service() {
     override fun onCreate() {
         super.onCreate()
         Log.i(TAG, "推理服务启动 pid=${Process.myPid()} tid=${Process.myTid()}")
-        // 预热：在一个具名线程里建会话，让 ONNX Runtime 的 intra-op 线程池继承这个线程名
-        // （Linux 的 comm 只能继承创建者名字；若在 Binder 线程里建会话，worker 全叫 binder:xxx_n，调试页里看不出是谁）
-        Thread({
-            // 注意：Thread.setPriority 只接受 1..10，Linux 的 -4 必须用 Process.setThreadPriority
-            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-            ensureDetector()
-        }, "infer-warmup").start()
+        // 注意：这里**不再**预热建模。模型尺寸/量化档位要等主进程 configure() 下发后才能定，
+        // 提前按默认值建会话，一旦配置不同就得推倒重建，白付一次冷启动代价。
     }
 
     override fun onBind(intent: Intent?): IBinder {
@@ -114,17 +143,25 @@ class FaceInferService : Service() {
         return stub
     }
 
+    /**
+     * 按调用方声明的尺寸建/取检测会话。
+     * 会话尺寸以"本次请求的 inputSize"为准而不是配置里的默认值：
+     * 这样即使 configure 因为绑定顺序晚到一步，也不会出现"传 640 的帧、用 320 的会话"这种错配。
+     */
     @Synchronized
-    private fun ensureDetector(): FaceDetector? {
-        detector?.let { return it }
+    private fun ensureDetector(size: Int = cfg.detInputSize): FaceDetector? {
+        detector?.let { if (detSizeInUse == size) return it }
+        runCatching { detector?.close() }
+        detector = null
         return runCatching {
-            FaceDetector(this, cfg.detInputSize, cfg).also {
+            FaceDetector(this, size, cfg).also {
                 detector = it
+                detSizeInUse = size
                 loadMs = it.loadMs
-                Log.i(TAG, "SCRFD 会话就绪，加载耗时 ${loadMs}ms，pid=${Process.myPid()}")
+                Log.i(TAG, "SCRFD 会话就绪 size=$size 后端=${it.actualProvider} 加载 ${it.loadMs}ms pid=${Process.myPid()}")
             }
         }.getOrElse {
-            Log.e(TAG, "模型加载失败", it)
+            Log.e(TAG, "模型加载失败 size=$size", it)
             null
         }
     }
