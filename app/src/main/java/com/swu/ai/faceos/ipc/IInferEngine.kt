@@ -56,6 +56,12 @@ interface IInferEngine {
 class RemoteEngine(
     private val context: Context,
     private val cfg: EngineConfig,
+    /**
+     * 在途帧闸门由调用方（相机流水线）注入并持有：
+     * 限流必须发生在"帧进入流水线"的那一刻，而不是等进了 detect() 才拦。
+     * 否则相机线程已经把整帧像素搬了一遍，再丢掉等于白做一次 4.9MB 拷贝。
+     */
+    private val gate: FrameGate = FrameGate(0),
 ) : IInferEngine {
 
     override val modeName = "双进程(Binder·:ai)"
@@ -65,7 +71,6 @@ class RemoteEngine(
     override val provider: String
         get() = runCatching { proxy?.provider() ?: "未加载" }.getOrDefault("未加载")
 
-    private val gate = FrameGate(cfg.inFlight)
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "infer-ipc").apply { priority = Thread.NORM_PRIORITY + 1 }
     }
@@ -102,6 +107,8 @@ class RemoteEngine(
 
     private var stopped = false
     private var bound = false
+    /** 连续失败次数：只用于退避与止损，成功后清零（reconnectCount 是累计值，给日志取证用） */
+    private var failStreak = 0
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -114,7 +121,8 @@ class RemoteEngine(
                 proxy?.configure(cfg.tag())
             }.onFailure { Log.w(TAG, "下发配置/读取服务信息失败", it) }
             lastError = null
-            Log.i(TAG, "已绑定 :ai 推理进程 pid=$enginePid 配置=${cfg.tag()}（第 ${reconnectCount} 次重连）")
+            failStreak = 0
+            Log.i(TAG, "已绑定 :ai 推理进程 pid=$enginePid 配置=${cfg.tag()}（第 $reconnectCount 次重连）")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -144,22 +152,38 @@ class RemoteEngine(
     private fun scheduleReconnect() {
         if (stopped) return
         reconnectCount++
+        failStreak++
+        if (failStreak > MAX_RECONNECT) {
+            lastError = "连续 $MAX_RECONNECT 次重连失败，检查 :ai 进程是否被系统限制"
+            Log.e(TAG, lastError!!)
+            return
+        }
+        // 退避：首次 300ms，之后逐步拉长到 3s，避免绑定不上时每 300ms 空转
+        val delayMs = (300L * failStreak).coerceAtMost(3_000L)
         main.postDelayed({
             if (stopped) return@postDelayed
             runCatching { context.unbindService(connection) }
             bound = false
             start()
-        }, 300L)
+        }, delayMs)
     }
 
     override fun start() {
         if (bound || stopped) return
         val intent = Intent(context, FaceInferService::class.java)
-        runCatching {
-            bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        val ok = runCatching {
+            context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         }.onFailure {
             lastError = "绑定失败：${it.message}"
-            Log.e(TAG, "bindService 失败", it)
+            Log.e(TAG, "bindService 异常", it)
+        }.getOrDefault(false)
+        bound = ok
+        if (!ok) {
+            // bindService 返回 false 时系统不会回调 onServiceDisconnected，
+            // 以前这里就静静卡死，界面永远停在"正在重连"却再也不重试。
+            lastError = "绑定 :ai 推理服务失败（bindService 返回 false）"
+            Log.w(TAG, "bindService 返回 false，安排第 $reconnectCount 次重试")
+            scheduleReconnect()
         }
     }
 
@@ -177,22 +201,21 @@ class RemoteEngine(
             lastError = "推理服务未就绪"
             return InferReply(emptyList(), 0f, 0f)
         }
-        if (!gate.tryEnter()) {
-            gate.onDrop()
-            return InferReply(emptyList(), 0f, 0f)
-        }
         val t0 = SystemClock.elapsedRealtimeNanos()
         return try {
             Trace.beginSection("FaceOS/binder-call")
-            val raw = p.detect(chw, inputSize)
-            Trace.endSection()
+            // endSection 必须紧贴 beginSection 放在 finally：跨进程调用抛异常时
+            // 否则会漏掉一次 endSection，此后所有 trace 区间都会串成一层
+            val raw = try {
+                p.detect(chw, inputSize)
+            } finally {
+                Trace.endSection()
+            }
             parse(raw, scale, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f)
         } catch (t: Throwable) {
             lastError = "调用失败：${t.javaClass.simpleName}"
             Log.e(TAG, "Binder 检测失败", t)
             InferReply(emptyList(), 0f, 0f)
-        } finally {
-            gate.exit()
         }
     }
 
@@ -258,6 +281,8 @@ class RemoteEngine(
 
     companion object {
         private const val TAG = "RemoteEngine"
+        /** 连续重连上限：超过就停下并如实报错，不再空转 */
+        private const val MAX_RECONNECT = 20
     }
 }
 
@@ -265,6 +290,8 @@ class RemoteEngine(
 class LocalEngine(
     private val context: Context,
     private val cfg: EngineConfig,
+    /** 与双进程一致：闸门由相机流水线注入，限流点在"帧进入流水线"处 */
+    private val gate: FrameGate = FrameGate(0),
 ) : IInferEngine {
 
     override val modeName = "单进程(本地直调)"
@@ -286,8 +313,6 @@ class LocalEngine(
 
     override val provider: String
         get() = det?.actualProvider ?: "CPU"
-
-    private val gate = FrameGate(cfg.inFlight)
 
     override fun start() {
         // 会话在调用线程上建立：单进程模式下这就是 UI 进程，冷启动会卡一下 ——
@@ -315,21 +340,17 @@ class LocalEngine(
 
     override fun detect(chw: ByteArray, inputSize: Int, scale: Float): InferReply {
         val d = det ?: return InferReply(emptyList(), 0f, 0f)
-        if (!gate.tryEnter()) {
-            gate.onDrop()
-            return InferReply(emptyList(), 0f, 0f)
-        }
         val t0 = SystemClock.elapsedRealtimeNanos()
+        Trace.beginSection("FaceOS/local-infer")
         return try {
-            Trace.beginSection("FaceOS/local-infer")
             val faces = runCatching { d.detectChw(chw, scale) }.getOrElse {
                 Log.e("LocalEngine", "本地检测失败", it); emptyList()
             }
-            Trace.endSection()
             val ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
             InferReply(faces, ms, ms) // 单进程没有 IPC，服务端耗时≈端到端耗时
         } finally {
-            gate.exit()
+            // 区间只在 finally 收口一次：begin 之后任何异常路径都不会漏掉 end
+            Trace.endSection()
         }
     }
 

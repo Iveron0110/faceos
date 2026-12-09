@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.swu.ai.faceos.bench.FpsMeter
 import com.swu.ai.faceos.bench.LatencyRecorder
 import com.swu.ai.faceos.camera.CameraController
 import com.swu.ai.faceos.infer.DetectedFace
@@ -54,6 +55,10 @@ import com.swu.ai.faceos.infer.EngineSettings
 import com.swu.ai.faceos.ipc.IInferEngine
 import com.swu.ai.faceos.ipc.LocalEngine
 import com.swu.ai.faceos.ipc.RemoteEngine
+import com.swu.ai.faceos.schedule.FrameGate
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
@@ -124,16 +129,55 @@ private fun DetectionPreview(
 
     // 部署形态由配置决定：单进程直调 or 双进程 Binder（第 7 周"进程与 IPC"对照的两组配置）
     val cfg = remember { EngineSettings.load(context) }
+    /**
+     * 【流水线三件套：生产者 / 有界缓冲 / 消费者】
+     * - 生产者：CameraX 的 ImageAnalysis 分析线程（单线程，30fps 出帧）
+     * - 有界缓冲：gate（Semaphore 在途许可）。拿不到许可直接丢帧，绝不排队 ——
+     *   排队只会让"看到的画面"和"算出来的框"差出好几帧，延迟不可预期
+     * - 消费者：固定大小的推理线程池，真正干活的是它，UI 主线程一次都不参与
+     *
+     * q0（不限流）在这套结构下才真的会"积压"：许可无穷 → 帧一直提交 → 池子排队 →
+     * 延迟越滚越大。这就是"背压"对照实验要展示的失败模式。
+     */
+    val gate = remember { FrameGate(cfg.inFlight) }
+    val workers = remember {
+        // 在途许可决定并发度：不限流时按 4 路并行（对齐 ORT 的 4 个 intra-op 线程）
+        val n = if (cfg.inFlight <= 0) 4 else cfg.inFlight.coerceIn(1, 4)
+        // 队列必须**有界**：一帧位图 1280×960 就是 4.9MB，无界队列在 q0+每帧检测时
+        // 会以 ~150MB/s 的速度堆到 OOM。容量给 8，满了由 CallerRunsPolicy 让相机线程自己算 ——
+        // 这是把背压直接传导回生产者，比静默丢帧或静默吃内存都诚实。
+        ThreadPoolExecutor(
+            n, n, 0L, TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(8),
+            { r -> Thread(r, "frame-worker").apply { isDaemon = true } },
+            ThreadPoolExecutor.CallerRunsPolicy(),
+        )
+    }
+    val fpsMeter = remember { FpsMeter() }
     val client = remember<IInferEngine> {
-        if (cfg.singleProcess) LocalEngine(context, cfg) else RemoteEngine(context, cfg)
+        if (cfg.singleProcess) LocalEngine(context, cfg, gate) else RemoteEngine(context, cfg, gate)
     }
     // 人脸库落盘到应用私有目录：重启 App / 进程被回收都能恢复，且全程不出设备
+    // 指纹绑定当前识别模型档位：换了量化档位旧库直接作废，不会拿 INT8 特征去比 FP32
     val matcher = remember {
-        FaceMatcher(storeFile = java.io.File(context.filesDir, "facebank.bin"))
+        FaceMatcher(
+            storeFile = java.io.File(context.filesDir, "facebank.bin"),
+            fingerprint = cfg.featureFingerprint(),
+        )
     }
     val latency = remember { LatencyRecorder(64) }
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
     val counter = remember { AtomicInteger(0) }
+    val recTick = remember { AtomicInteger(0) }
+    val liveTick = remember { AtomicInteger(0) }
+    val lastApplied = remember { AtomicInteger(0) }
+    /**
+     * 建档缓冲：最近的候选特征（已 L2 归一化）。
+     * 自动建档必须有质量门控 —— 一张运动模糊/侧脸的特征就能把 ID-1 占住，
+     * 之后本人反而永远被判"陌生人"，而用户根本不知道该点重置。
+     * 规则：连续 3 帧两两余弦 > 0.55 才落库。
+     */
+    val enrollBuf = remember { ArrayList<FloatArray>() }
     val dbgAlign = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val dbgLive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
@@ -143,6 +187,8 @@ private fun DetectionPreview(
     var verify by remember { mutableStateOf("识别：— ｜ 活体：—") }
     var verifyTs by remember { mutableStateOf(0L) }
     var bankCount by remember { mutableStateOf(matcher.enrolledCount()) }
+    // 库因换档被作废时，启动就说清楚，别让人对着"陌生人 60%"怀疑模型
+    var bankNote by remember { mutableStateOf(matcher.staleReason ?: "") }
     var nowTick by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -187,114 +233,169 @@ private fun DetectionPreview(
         )
     }
 
+    /**
+     * 一帧的完整处理：预处理 → 检测 → （按节奏）识别 → （按节奏）活体。
+     * 全程跑在 worker 线程上，结束时回收位图并释放一次在途许可。
+     */
+    fun processFrame(frameNo: Int, bitmap: Bitmap) {
+        try {
+            Trace.beginSection("FaceOS/infer-frame")
+            val prepStart = SystemClock.elapsedRealtimeNanos()
+            Trace.beginSection("FaceOS/preprocess")
+            val prepared = runCatching {
+                Preprocessor.letterboxChw(bitmap, cfg.detInputSize)
+            }.getOrNull()
+            Trace.endSection()
+            val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
+            val imageW = bitmap.width
+            val imageH = bitmap.height
+            if (prepared == null) return
+
+            val reply = client.detect(prepared.chw, cfg.detInputSize, prepared.scale)
+            val face = FaceAligner.largest(reply.faces)
+
+            var recMsg = verify.substringBefore(" ｜")
+            var liveMsg = verify.substringAfter(" ｜")
+            // 没脸时不要把上一次的旧数值留在屏幕上（截图取证会被误读）
+            if (face == null) {
+                recMsg = ""
+                liveMsg = ""
+            }
+            // 只处理"整张脸都在画面内"的帧：半张脸对不齐模板，建出来的档是垃圾特征
+            val fullyInside = face != null &&
+                face.x1 > imageW * 0.06f && face.y1 > imageH * 0.06f &&
+                face.x2 < imageW * 0.94f && face.y2 < imageH * 0.94f &&
+                (face.x2 - face.x1) > 48f
+            val recDue = recTick.incrementAndGet() % 3 == 0
+            if (face != null && !fullyInside && recDue) {
+                recMsg = "识别：人脸不完整，请正对镜头"
+            }
+            if (face != null && fullyInside && recDue) {
+                val aligned = runCatching {
+                    FaceAligner.alignForRecognition(bitmap, face)
+                }.getOrNull()
+                if (aligned != null) {
+                    if (dbgAlign.getAndSet(true).not()) dumpPng(context, aligned, "align.png")
+                    val chw = Preprocessor.letterboxChw(aligned, InferConfig.REC_INPUT_SIZE).chw
+                    aligned.recycle()
+                    val emb = client.embed(chw, InferConfig.REC_INPUT_SIZE)
+                    val norm = kotlin.math.sqrt(emb.sumOf { (it * it).toDouble() }).toFloat()
+                    Log.i("FaceOS/dbg", "emb norm=$norm head=${emb.take(4)}")
+                    if (norm > 1e-3f) {
+                        if (matcher.enrolledCount() == 0) {
+                            val q = unit(emb)
+                            val consistent = enrollBuf.isNotEmpty() && enrollBuf.all { cos(it, q) > 0.55f }
+                            if (enrollBuf.size >= 2 && consistent) {
+                                matcher.enroll("ID-1", q)
+                                enrollBuf.clear()
+                                bankCount = matcher.enrolledCount()
+                                bankNote = ""
+                                recMsg = "识别：已建档 ID-1（3 帧一致，本地保存）"
+                            } else {
+                                if (enrollBuf.size >= 2) enrollBuf.removeAt(0)
+                                enrollBuf.add(q)
+                                recMsg = "识别：建档中 ${enrollBuf.size}/3（请正对镜头保持不动）"
+                            }
+                        } else {
+                            val (id, sim) = matcher.match(emb)
+                            val pct = (sim.coerceAtLeast(0f) * 100).toInt()
+                            recMsg = if (id != null) "识别：$id 相似度 $pct%"
+                            else "识别：陌生人 $pct%"
+                        }
+                    }
+                }
+            }
+            // 活体：每 2 个处理完的帧跑一次
+            if (face != null && liveTick.incrementAndGet() % 2 == 0) {
+                val crop = runCatching {
+                    FaceAligner.cropForLiveness(bitmap, face)
+                }.getOrNull()
+                if (crop != null) {
+                    if (dbgLive.getAndSet(true).not()) dumpPng(context, crop, "live.png")
+                    val chw = Preprocessor.letterboxChw(crop, InferConfig.LIVENESS_INPUT_SIZE).chw
+                    crop.recycle()
+                    val p = client.liveness(chw, InferConfig.LIVENESS_INPUT_SIZE)
+                    Log.i("FaceOS/dbg", "live scores=${p.toList()} face=$face")
+                    val real = p.getOrElse(InferConfig.LIVENESS_REAL_INDEX) { 0f }
+                    liveMsg = "活体：真人置信度 ${(real * 100).toInt()}%"
+                }
+            }
+
+            fpsMeter.tick()
+            latency.record(reply.roundTripMs.toLong())
+            val snapshot = latency.snapshot()
+            val fps = fpsMeter.fps()
+            // 多路并行时结果可能乱序返回：只让"最新的那一帧"去刷新界面，
+            // 否则旧帧的框会盖掉新帧的框，截图取证时看到的是过期位置
+            val apply = frameNo >= lastApplied.get()
+            if (apply) lastApplied.set(frameNo)
+            mainExecutor.execute {
+                if (!apply) return@execute
+                frameSize = IntSize(imageW, imageH)
+                faces = reply.faces
+                // 只有真的算出结果才刷新文字；结果保持一段时间，方便停下来截图取证
+                if (recMsg.isNotEmpty() || liveMsg.isNotEmpty()) {
+                    verify = "$recMsg ｜ $liveMsg"
+                    verifyTs = SystemClock.elapsedRealtime()
+                }
+                stats = "${client.modeName} · ${cfg.tag()} | 样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
+                    "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
+                    "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | " +
+                    (if (fps > 0f) "实测 ${fps.toInt()}fps" else "实测 --fps") +
+                    "（${fpsMeter.framesInWindow()}帧/3s） | 人脸 ${reply.faces.size} | " +
+                    "主 ${Process.myPid()} / " +
+                    (if (client.isRemote) "AI ${client.enginePid}" else "AI 同进程") +
+                    " | 丢帧 ${gate.droppedCount()}"
+            }
+        } finally {
+            Trace.endSection()
+            bitmap.recycle()
+        }
+    }
+
     DisposableEffect(controller) {
         client.start()
         controller.start { image ->
             // 隔帧检测：相机 30fps，检测 15fps，避免分析线程被长时间占满
             if (counter.incrementAndGet() % cfg.detectEvery.coerceAtLeast(1) != 0) return@start
+            // 【限流点】必须在建位图之前拿许可：拿不到就直接丢，连 4.9MB 的像素搬运都不做
+            if (!gate.tryEnter()) {
+                gate.onDrop()
+                return@start
+            }
             Trace.beginSection("FaceOS/cam-frame")
-            try {
-                val prepStart = SystemClock.elapsedRealtimeNanos()
-                val bitmap = image.toUprightBitmap()
-                Trace.beginSection("FaceOS/preprocess")
-                val prepared = runCatching {
-                    Preprocessor.letterboxChw(bitmap, cfg.detInputSize)
-                }.getOrNull()
-                Trace.endSection()
-                val prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000
-                val imageW = bitmap.width
-                val imageH = bitmap.height
-                if (prepared == null) {
-                    bitmap.recycle()
-                    return@start
-                }
-
-                // 检测（同步：后面还要拿这张 bitmap 做对齐裁剪）
-                val reply = client.detect(prepared.chw, cfg.detInputSize, prepared.scale)
-                val face = FaceAligner.largest(reply.faces)
-
-                var recMsg = verify.substringBefore(" ｜")
-                var liveMsg = verify.substringAfter(" ｜")
-                // 没脸时不要把上一次的旧数值留在屏幕上（截图取证会被误读）
-                if (face == null) {
-                    recMsg = ""
-                    liveMsg = ""
-                }
-                // 识别：每 3 次检测（约 6 帧）跑一次，低价值帧不浪费 CPU
-                // 只处理"整张脸都在画面内"的帧：半张脸对不齐模板，建出来的档是垃圾特征
-                val fullyInside = face != null &&
-                    face.x1 > imageW * 0.06f && face.y1 > imageH * 0.06f &&
-                    face.x2 < imageW * 0.94f && face.y2 < imageH * 0.94f &&
-                    (face.x2 - face.x1) > 48f
-                if (face != null && !fullyInside && counter.get() % 6 == 0) {
-                    recMsg = "识别：人脸不完整，请正对镜头"
-                }
-                if (face != null && fullyInside && counter.get() % 6 == 0) {
-                    val aligned = runCatching {
-                        FaceAligner.alignForRecognition(bitmap, face)
-                    }.getOrNull()
-                    if (aligned != null) {
-                        if (dbgAlign.getAndSet(true).not()) dumpPng(context, aligned, "align.png")
-                        val chw = Preprocessor.letterboxChw(aligned, InferConfig.REC_INPUT_SIZE).chw
-                        aligned.recycle()
-                        val emb = client.embed(chw, InferConfig.REC_INPUT_SIZE)
-                        val norm = kotlin.math.sqrt(emb.sumOf { (it * it).toDouble() }).toFloat()
-                        Log.i("FaceOS/dbg", "emb norm=$norm head=${emb.take(4)}")
-                        if (norm > 1e-3f) {
-                            if (matcher.enrolledCount() == 0) {
-                                matcher.enroll("ID-1", emb)
-                                bankCount = matcher.enrolledCount()
-                                recMsg = "识别：已建档 ID-1（本地保存）"
-                            } else {
-                                val (id, sim) = matcher.match(emb)
-                                val pct = (sim.coerceAtLeast(0f) * 100).toInt()
-                                recMsg = if (id != null) "识别：$id 相似度 $pct%"
-                                else "识别：陌生人 $pct%"
-                            }
-                        }
-                    }
-                }
-                // 活体：每 2 次检测跑一次
-                if (face != null && counter.get() % 4 == 0) {
-                    val crop = runCatching {
-                        FaceAligner.cropForLiveness(bitmap, face)
-                    }.getOrNull()
-                    if (crop != null) {
-                        if (dbgLive.getAndSet(true).not()) dumpPng(context, crop, "live.png")
-                        val chw = Preprocessor.letterboxChw(crop, InferConfig.LIVENESS_INPUT_SIZE).chw
-                        crop.recycle()
-                        val p = client.liveness(chw, InferConfig.LIVENESS_INPUT_SIZE)
-                        Log.i("FaceOS/dbg", "live scores=${p.toList()} face=$face")
-                        val real = p.getOrElse(InferConfig.LIVENESS_REAL_INDEX) { 0f }
-                        liveMsg = "活体：真人置信度 ${(real * 100).toInt()}%"
-                    }
-                }
-
-                bitmap.recycle()
-                latency.record(reply.roundTripMs.toLong())
-                val snapshot = latency.snapshot()
-                val approxFps =
-                    if (reply.roundTripMs > 0f) (1000 / (reply.roundTripMs * 2)).toInt() else 0
-                mainExecutor.execute {
-                    frameSize = IntSize(imageW, imageH)
-                    faces = reply.faces
-                    // 只有真的算出结果才刷新文字；结果保持 10 秒，方便停下来截图取证
-                    if (recMsg.isNotEmpty() || liveMsg.isNotEmpty()) {
-                        verify = "$recMsg ｜ $liveMsg"
-                        verifyTs = SystemClock.elapsedRealtime()
-                    }
-                    stats = "${client.modeName} · ${cfg.tag()} | 样本 ${snapshot.count} 次 | 预处理 ${prepMs}ms | " +
-                        "往返 ${reply.roundTripMs.toInt()}ms(服务 ${reply.serviceMs.toInt()}ms) | " +
-                        "P50 ${snapshot.p50Ms}ms | P95 ${snapshot.p95Ms}ms | 约 ${approxFps}fps | " +
-                        "人脸 ${reply.faces.size} | 主 ${Process.myPid()} / AI ${client.enginePid} | " +
-                        "丢帧 ${client.droppedCount()}"
-                }
+            val bitmap = try {
+                image.toUprightBitmap()
+            } catch (t: Throwable) {
+                Log.w("FaceOS", "帧转位图失败", t)
+                null
             } finally {
                 Trace.endSection()
+            }
+            // 相机线程只做"采集 + 转位图 + 投递"，然后在 1ms 内返回，立刻去拿下一帧
+            val frameNo = counter.get()
+            if (bitmap == null) {
+                gate.exit()
+                return@start
+            }
+            try {
+                workers.execute {
+                    try {
+                        processFrame(frameNo, bitmap)
+                    } finally {
+                        // 无论成功、失败还是提前 return，许可都要还回去
+                        gate.exit()
+                    }
+                }
+            } catch (t: Throwable) {
+                // 线程池已关闭（界面正在销毁）：许可和位图都不能漏
+                bitmap.recycle()
+                gate.exit()
             }
         }
         onDispose {
             controller.stop()
+            workers.shutdown()
             client.release()
         }
     }
@@ -369,9 +470,24 @@ private fun DetectionPreview(
                     .clickable {
                         matcher.clear()
                         bankCount = 0
+                        bankNote = ""
                         verifyTs = 0L
                         verify = "识别：人脸库已清空，下一张脸将建档为 ID-1 ｜ 活体：—"
                     },
+            )
+            // 库与模型的绑定关系要写在界面上：答辩时"凭什么说换档必须重建库"就看这一行
+            Text(
+                text = buildString {
+                    append("库指纹 ${cfg.featureFingerprint()}")
+                    if (bankNote.isNotEmpty()) append("\n$bankNote")
+                },
+                color = if (bankNote.isEmpty()) Color(0xFF9E9E9E) else Color(0xFFFFD54F),
+                fontSize = 8.sp,
+                maxLines = 3,
+                modifier = Modifier
+                    .padding(top = 2.dp)
+                    .background(Color(0x99000000))
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
             )
         }
 
@@ -379,11 +495,28 @@ private fun DetectionPreview(
         SystemStatusPanel(
             mainPid = Process.myPid(),
             aiPid = client.enginePid,
-            availablePermits = { client.availablePermits() },
-            droppedFrames = { client.droppedCount() },
+            availablePermits = { gate.availablePermits() },
+            droppedFrames = { gate.droppedCount() },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
+}
+
+/** L2 归一化：归一化之后余弦就等于点积，建档一致性检查只要点积即可 */
+private fun unit(v: FloatArray): FloatArray {
+    var n = 0f
+    for (x in v) n += x * x
+    n = kotlin.math.sqrt(n)
+    if (n < 1e-6f) return v
+    return FloatArray(v.size) { v[it] / n }
+}
+
+/** 两个已归一化向量的余弦相似度 */
+private fun cos(a: FloatArray, b: FloatArray): Float {
+    if (a.size != b.size) return 0f
+    var s = 0f
+    for (i in a.indices) s += a[i] * b[i]
+    return s
 }
 
 /** 调试用：把中间图存到应用私有目录（adb 可直接 pull） */

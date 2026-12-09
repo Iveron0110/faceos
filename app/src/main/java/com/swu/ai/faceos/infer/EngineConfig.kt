@@ -46,6 +46,13 @@ data class EngineConfig(
 
     fun livenessModelPath(): String =
         if (quantized) "${InferConfig.MODEL_DIR}/int8/minifasnet_v2_int8.onnx" else InferConfig.MODEL_LIVENESS
+
+    /**
+     * 特征来源指纹：识别模型文件名 + 输入尺寸。
+     * 人脸库里存的是这个模型算出来的向量，换档必须换库，否则本人会被判成陌生人。
+     */
+    fun featureFingerprint(): String =
+        recModelPath().substringAfterLast('/') + "@" + InferConfig.REC_INPUT_SIZE
 }
 
 /**

@@ -82,8 +82,12 @@ class FaceDetector(
         )
         try {
             Trace.beginSection("FaceOS/ort-run")
-            val result = session.run(mapOf(inputName to tensor))
-            Trace.endSection()
+            // 区间在 finally 收口：推理抛异常时也必须配对，否则该线程的 trace 栈错位
+            val result = try {
+                session.run(mapOf(inputName to tensor))
+            } finally {
+                Trace.endSection()
+            }
             try {
                 return decode(result, scale)
             } finally {
