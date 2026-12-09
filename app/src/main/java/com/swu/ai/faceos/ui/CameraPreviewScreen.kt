@@ -178,6 +178,13 @@ private fun DetectionPreview(
      * 规则：连续 3 帧两两余弦 > 0.55 才落库。
      */
     val enrollBuf = remember { ArrayList<FloatArray>() }
+    /**
+     * 活体时序窗口：最近 5 次单帧真人概率。
+     * 单帧结论不稳 —— MiniFASNet 对光照突变、眨眼、手遮一下都会跳，
+     * 界面上的"活体 99%"其实是某一帧的瞬时值。取中位数 + 一致帧数，
+     * 既压掉抖动，也直接给出了"这个判定稳不稳"的量化依据（答辩问局限性就答这个）。
+     */
+    val liveHist = remember { ArrayList<Float>() }
     val dbgAlign = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val dbgLive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
@@ -260,6 +267,7 @@ private fun DetectionPreview(
             if (face == null) {
                 recMsg = ""
                 liveMsg = ""
+                synchronized(liveHist) { liveHist.clear() }
             }
             // 只处理"整张脸都在画面内"的帧：半张脸对不齐模板，建出来的档是垃圾特征
             val fullyInside = face != null &&
@@ -317,7 +325,20 @@ private fun DetectionPreview(
                     val p = client.liveness(chw, InferConfig.LIVENESS_INPUT_SIZE)
                     Log.i("FaceOS/dbg", "live scores=${p.toList()} face=$face")
                     val real = p.getOrElse(InferConfig.LIVENESS_REAL_INDEX) { 0f }
-                    liveMsg = "活体：真人置信度 ${(real * 100).toInt()}%"
+                    // 单帧 → 5 帧中位数 + 一致率：压抖动，同时给出"判定有多稳"
+                    val (median, agree, n) = synchronized(liveHist) {
+                        liveHist.add(real)
+                        if (liveHist.size > 5) liveHist.removeAt(0)
+                        val sorted = liveHist.sorted()
+                        val med = sorted[sorted.size / 2]
+                        val same = liveHist.count { (it >= 0.5f) == (med >= 0.5f) }
+                        Triple(med, same, liveHist.size)
+                    }
+                    liveMsg = if (median >= 0.5f) {
+                        "活体：真人 ${(median * 100).toInt()}%（$agree/$n 帧一致）"
+                    } else {
+                        "活体：疑似翻拍 ${((1f - median) * 100).toInt()}%（$agree/$n 帧一致）"
+                    }
                 }
             }
 

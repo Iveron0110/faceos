@@ -21,6 +21,16 @@ class PreparedFrame(
  */
 object Preprocessor {
 
+    /**
+     * 像素缓冲按线程复用。
+     *
+     * 原来每帧 `IntArray(newW * newH)`：320 输入下是 76.8KB/帧，跳帧检测时约 15 帧/秒，
+     * 也就是每秒 1.1MB 的短期垃圾，再叠加每帧 4.9MB 的位图，GC 会被逼到每秒一次。
+     * 复用之后分配只发生在尺寸变化时（一次运行里基本不会变）。
+     * 用 ThreadLocal 而不是共享字段：流水线里有多条 worker 线程并行跑预处理，共享会串数据。
+     */
+    private val pixelBuf = ThreadLocal.withInitial { IntArray(0) }
+
     fun letterboxChw(bitmap: Bitmap, inputSize: Int): PreparedFrame {
         val srcW = bitmap.width
         val srcH = bitmap.height
@@ -31,7 +41,12 @@ object Preprocessor {
         val scaled = if (newW == srcW && newH == srcH) bitmap
         else Bitmap.createScaledBitmap(bitmap, newW, newH, true)
 
-        val pixels = IntArray(newW * newH)
+        val need = newW * newH
+        var pixels = pixelBuf.get()
+        if (pixels.size < need) {
+            pixels = IntArray(need)
+            pixelBuf.set(pixels)
+        }
         scaled.getPixels(pixels, 0, newW, 0, 0, newW, newH)
         if (scaled !== bitmap) scaled.recycle()
 

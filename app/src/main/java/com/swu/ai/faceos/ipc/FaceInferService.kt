@@ -14,6 +14,7 @@ import com.swu.ai.faceos.infer.EngineConfig
 import com.swu.ai.faceos.infer.EngineSettings
 import com.swu.ai.faceos.infer.FaceRecognizer
 import com.swu.ai.faceos.infer.InferConfig
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
  * 独立进程内的人脸推理服务（android:process=":ai"）。
@@ -45,31 +46,49 @@ class FaceInferService : Service() {
     private var liveness: FaceLiveness? = null
     private var loadMs: Long = 0L
 
+    /**
+     * 会话生命周期用读写锁保护。
+     *
+     * 场景：Binder 线程池里可能同时有 4 个 detect() 在跑（q4），此时主进程下发 configure()
+     * 会 close 掉这三个会话。ORT 的 OrtSession.close() 不是"等当前 Run 结束"，而是直接释放
+     * native 资源 —— 正在跑的推理会拿到野指针。这类崩溃在 demo 里是致命的，而且难复现。
+     * 所以：推理持读锁（可并发），configure/onDestroy 持写锁（独占，等所有推理退出后才动手）。
+     */
+    private val rw = ReentrantReadWriteLock()
+    private val readLock = rw.readLock()
+    private val writeLock = rw.writeLock()
+
     private val stub = object : IFaceInfer.Stub() {
 
         override fun configure(cfg: String) {
             val parsed = EngineSettings.parse(cfg)
-            val changed = parsed != this@FaceInferService.cfg
-            this@FaceInferService.cfg = parsed
-            Log.i(TAG, "收到配置 $cfg (changed=$changed) pid=${Process.myPid()}")
-            // 配置变了就丢掉旧会话，下次请求按新配置重建；否则等于白改
-            if (changed) {
-                runCatching { detector?.close(); recognizer?.close(); liveness?.close() }
-                detector = null
-                recognizer = null
-                liveness = null
-                detSizeInUse = 0
-                // 仍然用具名线程预热：Linux 的线程名由创建者继承，
-                // 若在 Binder 线程里建模，ORT 的 worker 全叫 binder:xxx_n，调试页里就分不清是谁在算
-                Thread({
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-                    ensureDetector(parsed.detInputSize)
-                }, "infer-warmup").start()
+            writeLock.lock()
+            try {
+                val changed = parsed != this@FaceInferService.cfg
+                this@FaceInferService.cfg = parsed
+                Log.i(TAG, "收到配置 $cfg (changed=$changed) pid=${Process.myPid()}")
+                // 配置变了就丢掉旧会话，下次请求按新配置重建；否则等于白改
+                if (changed) {
+                    runCatching { detector?.close(); recognizer?.close(); liveness?.close() }
+                    detector = null
+                    recognizer = null
+                    liveness = null
+                    detSizeInUse = 0
+                    // 仍然用具名线程预热：Linux 的线程名由创建者继承，
+                    // 若在 Binder 线程里建模，ORT 的 worker 全叫 binder:xxx_n，调试页里就分不清是谁在算
+                    Thread({
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+                        ensureDetector(parsed.detInputSize)
+                    }, "infer-warmup").start()
+                }
+            } finally {
+                writeLock.unlock()
             }
         }
 
         override fun detect(chwRgb: ByteArray, inputSize: Int): FloatArray {
             val t0 = SystemClock.elapsedRealtimeNanos()
+            readLock.lock()
             Trace.beginSection("FaceOS/infer-service")
             try {
                 // 数据完整性自检放在建模之前：长度对不上就是调用方和服务端尺寸不一致，
@@ -90,10 +109,12 @@ class FaceInferService : Service() {
                 return pack(svcMs, faces)
             } finally {
                 Trace.endSection()
+                readLock.unlock()
             }
         }
 
         override fun embed(chwRgb: ByteArray, inputSize: Int): FloatArray {
+            readLock.lock()
             Trace.beginSection("FaceOS/infer-embed")
             try {
                 val rec = ensureRecognizer() ?: return FloatArray(512)
@@ -103,10 +124,12 @@ class FaceInferService : Service() {
                 }
             } finally {
                 Trace.endSection()
+                readLock.unlock()
             }
         }
 
         override fun liveness(chwRgb: ByteArray, inputSize: Int): FloatArray {
+            readLock.lock()
             Trace.beginSection("FaceOS/infer-liveness")
             try {
                 val live = ensureLiveness() ?: return FloatArray(3)
@@ -116,6 +139,7 @@ class FaceInferService : Service() {
                 }
             } finally {
                 Trace.endSection()
+                readLock.unlock()
             }
         }
 
