@@ -46,13 +46,15 @@ adb shell am start -n com.swu.ai.faceos/.MainActivity
 
 ```bat
 REM 单进程直调（不 bind :ai，用于对照 IPC 开销）
-adb shell am start -n com.swu.ai.faceos/.MainActivity --es cfg "fp32_t4_cpu_1proc_q1"
+adb shell am start -n com.swu.ai.faceos/.MainActivity --es cfg "fp32_t4_cpu_1proc_q1_det320"
 
-REM INT8 量化 + 双进程
-adb shell am start -n com.swu.ai.faceos/.MainActivity --es cfg "int8_t4_cpu_2proc_q1"
+REM INT8 量化 + 双进程 + 每帧检测（背压对照最明显的一组）
+adb shell am start -n com.swu.ai.faceos/.MainActivity --es cfg "int8_t4_cpu_2proc_q1_det320_skip1"
 ```
 
 配置串语法：`{fp32|int8}_{t线程数}_{cpu|nnapi}_{1proc|2proc}_q{在途许可}_det{输入尺寸}_skip{跳帧}`。
+`q0` = 不限流（无界提交），`q1` = 只允许 1 帧在途，`q4` = 4 帧并行。
+**切换配置必须带 `-S`**，否则 Activity 已在前台时 intent 只投递给现有实例、`onCreate` 不重跑、cfg 不生效。
 
 ### 3.3 无人值守基准
 
@@ -91,47 +93,90 @@ INT8 量化脚本 `tools/quantize_models.py`，用 `quantize_dynamic`（只量�
 | MiniFASNet | 1703KB | 556KB | 33% | 真人置信度 99.39% → 99.72% |
 
 **重要限制**：EdgeFace 量化后特征空间有偏移（余弦 0.916），所以 INT8 模式下**建档与匹配必须用同一个模型**，
-不能拿 FP32 建好的库去匹配 INT8 特征。切换量化开关后需要点一次「重置人脸库」。
+不能拿 FP32 建好的库去匹配 INT8 特征。
+
+这一点已经由程序强制保证，不依赖人记：`facebank.bin` 里写了指纹
+`<识别模型文件名>@<输入尺寸>`（例如 `edgeface_xxs_int8.onnx@112`）。
+换档后旧库指纹不匹配，加载时直接作废并删除，界面用黄字提示"人脸库来自 X，当前是 Y，已作废"，
+随后按 3 帧一致性门控自动重建。左下角常显当前库指纹，答辩可当场指着它解释。
 
 ## 5. 架构
 
 ```
-摄像头 (CameraX ImageAnalysis, RGBA_8888)
-  └─ :main 进程
-       ImageProxy → 摆正 Bitmap → letterbox 成 CHW 字节
-       ├─ [双进程] Binder → :ai 进程 IFaceInfer.detect() → ONNX Runtime
-       └─ [单进程] 直接调用本进程内的 FaceDetector
-       ↓ 人脸框 + 5 关键点
-       对齐(3 点仿射到 ArcFace 112 模板) → EdgeFace → 512 维 → L2 归一 → 余弦比对
-       裁剪(框宽×2.7 → 80×80) → MiniFASNet → 3 类 softmax → 真人概率
+摄像头 (CameraX ImageAnalysis, RGBA_8888, 1280×960, 由 CameraX 转正)
+  └─ 分析线程（生产者，单线程，30fps）
+       ├─ 隔帧判断 (detectEvery)
+       ├─ FrameGate.tryEnter()  ←—— Semaphore 在途许可，拿不到直接丢帧，位图都不建
+       ├─ ImageProxy → 正方向 Bitmap（4.9MB）
+       └─ 投递给 frame-worker 线程池（有界队列 8 + CallerRuns，满了让相机线程自己算）
+            │
+            ├─ [双进程] Binder → :ai 进程 IFaceInfer.detect() → ONNX Runtime（读写锁保护会话）
+            └─ [单进程] 直接调用本进程内的 FaceDetector
+            │
+            ├─ letterbox 320×320 → CHW 字节 → 检测（框 + 5 关键点）
+            ├─ 每 3 帧：3 点仿射对齐到 ArcFace 112 → EdgeFace → 512 维 → L2 归一 → 余弦比对
+            └─ 每 2 帧：框宽×2.7 → 80×80 → MiniFASNet → 真人概率 → 最近 5 帧取中位数 + 一致率
 ```
+
+实时链路的三层分工（这是"线程与调度"这条要求的落点）：
+
+| 角色 | 线程 | 职责 | 禁止事项 |
+|---|---|---|---|
+| 生产者 | CameraX 分析线程 | 取帧、转位图、投递 | 不做推理 |
+| 缓冲 | Semaphore（`FrameGate`） | 限制在途帧数 | 不排队，拿不到许可就丢 |
+| 消费者 | `frame-worker` 线程池 | 预处理 + 三模型推理 | 不碰 UI |
+| 渲染 | Compose/UI 主线程 | 画框、刷文字 | 不做任何推理 |
+
+## 6. 实测性能（2026-12-09 真机复测，Reno12 / 天玑8250）
+
+界面上的 fps 是**实测值**（3 秒滑窗数完成帧数），不是拿单帧耗时倒推的估算。
+同一相机、同一张人脸、FP32 + 4 线程 + 320 输入：
+
+| 配置 | 往返 | P50 / P95 | 实测 fps | 丢帧 | 剩余许可 |
+|---|---|---|---|---|---|
+| q1 · skip2（推荐） | 22~39ms | 25 / 36ms | 13~14 | 8~101 | 0 |
+| q0 不限流 · skip2 | 23ms | 30 / 37ms | 15 | 0 | 不限 |
+| q4 四许可 · skip2 | 51ms | 26 / 45ms | 14 | 0 | 3 |
+| q1 · skip1（每帧都算） | 32ms | 24 / 32ms | 18 | 119 | 0 |
+| q0 不限流 · skip1 | 55ms | 79 / **170**ms | 27 | 0 | 不限 |
+
+读法：限流不是省 CPU，是**让延迟可预期**。每帧都算时不限流吞吐更高（27fps），但 P95 到 170ms，
+框会明显滞后；q1 主动丢掉 119 帧，换回 P95 32ms。q4 则是纯浪费——4 路并发把往返从 22ms 顶到 51ms，
+帧率一点没涨（AI 进程 CPU 已经 179%）。
+
+单进程 vs 双进程（fp32 / 4t / 320 / q1）：单进程往返 37ms、12fps、整机内存 371MB；
+双进程往返 22~39ms、13~14fps、主 286MB + AI 209MB。单进程省掉一次 Binder 往返，但内存全压在一个进程里。
 
 关键源文件：
 
 | 文件 | 职责 |
 |---|---|
-| `ipc/IFaceInfer.aidl` | Binder 契约：detect / embed / liveness / servicePid / modelLoadMs / provider |
-| `ipc/FaceInferService.kt` | `android:process=":ai"`，三会话懒加载 + `infer-warmup` 具名预热线程 |
-| `ipc/IInferEngine.kt` | `RemoteEngine`（Binder）与 `LocalEngine`（同进程）两种实现，断连自动重连 |
-| `infer/EngineConfig.kt` | 量化/线程/后端/单双进程/限流/跳帧/输入尺寸，运行时从 SharedPreferences 读 |
+| `ipc/IFaceInfer.aidl` | Binder 契约：detect / embed / liveness / servicePid / modelLoadMs / provider / crashForTest |
+| `ipc/FaceInferService.kt` | `android:process=":ai"`，三会话懒加载 + `infer-warmup` 具名预热线程；`ReentrantReadWriteLock` 保护会话（推理持读锁、configure 持写锁） |
+| `ipc/IInferEngine.kt` | `RemoteEngine`（Binder）与 `LocalEngine`（同进程）两种实现；断连自动重连，退避 300ms→3s、上限 20 次 |
+| `infer/EngineConfig.kt` | 量化/线程/后端/单双进程/限流/跳帧/输入尺寸，运行时从 SharedPreferences 读；`featureFingerprint()` 给库打指纹 |
 | `infer/FaceDetector.kt` | SCRFD 解码：`anchor center = grid*stride`、`bbox = distance2bbox`、NMS IoU 0.4 |
 | `infer/FaceAligner.kt` | 3 点仿射对齐 + 活体宽松裁剪 |
-| `infer/FaceMatcher.kt` | L2 归一 + 余弦；人脸库落盘 `files/facebank.bin`（原子改名） |
-| `schedule/FrameGate.kt` | Semaphore 限流，拿不到许可直接丢帧而不是排队 |
+| `infer/FaceMatcher.kt` | L2 归一 + 余弦；人脸库落盘 `files/facebank.bin`（原子改名 + 模型指纹） |
+| `infer/Preprocessor.kt` | letterbox → CHW 字节；像素缓冲 ThreadLocal 复用 |
+| `schedule/FrameGate.kt` | Semaphore 在途许可，`permits<=0` 表示不限流（直通） |
+| `ui/CameraPreviewScreen.kt` | 实时链路：生产者/许可/线程池三层；活体 5 帧中位数、识别 3 帧建档门控、实测 fps |
+| `bench/FpsMeter.kt` | 3 秒滑窗实测帧率（不是 `1000/耗时` 估算） |
 | `debug/ProcSampler.kt` | 直接读 `/proc/<pid>/{stat,status,task/*}`，1 秒刷新 |
 | `bench/BenchRunner.kt` | 固定输入基准，输出 CSV |
 
-## 6. 已知限制
+## 7. 已知限制
 
-1. **活体对屏幕翻拍会漏检**。640×480 分析流时，脸只有约 120px，裁到 80×80 后屏幕摩尔纹被抹平，
-   播放人脸视频的手机被判定为 99% 真人（有截图留证）。分析流已提到 1280×960，需要重测；
+1. **活体对屏幕翻拍可能漏检**。640×480 分析流时，脸只有约 120px，裁到 80×80 后屏幕摩尔纹被抹平，
+   播放人脸视频的手机被判定为 99% 真人（有截图留证）。分析流已提到 1280×960，
+   并加了「最近 5 帧取中位数 + 一致帧数」的时序判定；三类样本（真人 / 打印 / 屏幕）的对照**尚未实测**。
    若仍漏检，正确解法是加频域/摩尔纹特征或多模型集成，而不是调阈值。
 2. **NNAPI 不一定可用**。它在部分机型上会因算子不支持静默回落 CPU，甚至导致设备异常。
    代码里做了 try-catch 回落，并用 `provider()` 如实上报真实后端，界面上不会假装"已加速"。
-3. **INT8 与 FP32 的人脸库不通用**，切换后需重建。
+3. **INT8 与 FP32 的人脸库不通用**：已由指纹机制自动作废并重建，不需要人工点重置。
 4. 无线调试端口每次重开都会变，重连要用 `adb mdns services` 现取。
 
-## 7. 目录
+## 8. 目录
 
 ```
 app/src/main/
