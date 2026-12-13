@@ -19,6 +19,7 @@ import com.swu.ai.faceos.infer.InferConfig
 import com.swu.ai.faceos.infer.PreparedFrame
 import com.swu.ai.faceos.schedule.FrameGate
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 推理引擎的统一抽象。
@@ -47,6 +48,17 @@ interface IInferEngine {
 
     fun droppedCount(): Int
     fun availablePermits(): Int
+
+    /** 最近一次故障原因（断连 / 超时 / 模型加载失败 / 序列化失败），正常时为 null */
+    val lastError: String?
+        get() = null
+
+    /**
+     * IPC 通道的运行时快照（多行文本，直接贴到调试页）：
+     * 绑定状态、远端 PID、请求次数、失败/超时次数、重连次数、最近一次事务的编号与收发时间。
+     * 单进程模式没有 Binder 事务，返回一句说明即可。
+     */
+    fun ipcSnapshot(): String = ""
 
     /** 故障注入：让 :ai 进程自杀（单进程模式无操作）。默认空实现，只有双进程有意义。 */
     fun crashForTest() {}
@@ -97,8 +109,49 @@ class RemoteEngine(
 
     /** 给 UI 看的最后一次故障原因（断连/超时/序列化失败） */
     @Volatile
-    var lastError: String? = null
+    override var lastError: String? = null
         private set
+
+    // ───────────────────────── IPC 事务记录 ─────────────────────────
+    // 要求："记录请求编号、发送/接收时间、进程 PID 和异常状态"。
+    // 每个 Binder 事务分配一个自增编号，记录发起时刻、返回时刻、耗时与结果状态；
+    // 计数器另存，便于调试页直接显示"请求多少次、失败多少次、超时多少次"。
+
+    private val ipcSeq = AtomicInteger(0)
+    private val ipcOk = AtomicInteger(0)
+    private val ipcFail = AtomicInteger(0)
+    private val ipcTimeout = AtomicInteger(0)
+
+    /** 一次 Binder 事务的记录（时间均为墙上时钟，便于和 logcat/Perfetto 对齐） */
+    private data class IpcRec(
+        val seq: Int,
+        val sendWall: Long,
+        val recvWall: Long,
+        val durMs: Long,
+        val pid: Int,
+        val status: String,
+    )
+
+    private val lastRec = java.util.concurrent.atomic.AtomicReference<IpcRec?>(null)
+
+    /** 当前在途事务的起始时刻（ns），0 表示没有在途事务 —— 看门狗据此判断超时 */
+    private val callStartNs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val timeoutFlagged = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val watchdogHandler = Handler(Looper.getMainLooper())
+    private val watchdog = object : Runnable {
+        override fun run() {
+            val start = callStartNs.get()
+            if (start != 0L) {
+                val el = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000
+                if (el > IPC_TIMEOUT_MS && timeoutFlagged.compareAndSet(false, true)) {
+                    ipcTimeout.incrementAndGet()
+                    lastError = "IPC 超时 ${el}ms（:ai 未在 ${IPC_TIMEOUT_MS}ms 内返回）"
+                    Log.e(TAG, "IPC 事务超时：已在途 ${el}ms，远端 pid=$enginePid")
+                }
+            }
+            watchdogHandler.postDelayed(this, 200L)
+        }
+    }
 
     /** 已自动重连次数（答辩时可以直接展示"杀掉服务进程后自愈"） */
     @Volatile
@@ -169,7 +222,12 @@ class RemoteEngine(
     }
 
     override fun start() {
-        if (bound || stopped) return
+        if (stopped) return
+        // 看门狗只在双进程模式下有意义：同步 Binder 调用卡住时，主线程无法感知，
+        // 这里每 200ms 检查一次在途事务是否已超过 IPC_TIMEOUT_MS
+        watchdogHandler.removeCallbacks(watchdog)
+        watchdogHandler.postDelayed(watchdog, 200L)
+        if (bound) return
         val intent = Intent(context, FaceInferService::class.java)
         val ok = runCatching {
             context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
@@ -189,62 +247,84 @@ class RemoteEngine(
 
     override fun release() {
         stopped = true
+        watchdogHandler.removeCallbacks(watchdog)
         if (bound) runCatching { context.unbindService(connection) }
         proxy = null
         ready = false
         worker.shutdown()
     }
 
-    override fun detect(chw: ByteArray, inputSize: Int, scale: Float): InferReply {
-        val p = proxy
-        if (p == null) {
+    /**
+     * 所有 Binder 事务的统一入口：编号 → 记发送时刻 → 调用 → 记接收时刻/结果。
+     * 成功/异常都要留下记录，超时由看门狗另行计数（同步调用无法中断，只能事后暴露）。
+     */
+    private fun <T> ipcWrap(section: String, empty: T, body: () -> T): T {
+        if (proxy == null) {
+            ipcFail.incrementAndGet()
             lastError = "推理服务未就绪"
-            return InferReply(emptyList(), 0f, 0f)
+            return empty
         }
+        val seq = ipcSeq.incrementAndGet()
+        val sendWall = System.currentTimeMillis()
         val t0 = SystemClock.elapsedRealtimeNanos()
-        return try {
-            Trace.beginSection("FaceOS/binder-call")
-            // endSection 必须紧贴 beginSection 放在 finally：跨进程调用抛异常时
-            // 否则会漏掉一次 endSection，此后所有 trace 区间都会串成一层
-            val raw = try {
-                p.detect(chw, inputSize)
+        callStartNs.set(t0)
+        timeoutFlagged.set(false)
+        var status = "OK"
+        try {
+            Trace.beginSection(section)
+            return try {
+                body()
             } finally {
                 Trace.endSection()
             }
-            parse(raw, scale, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f)
         } catch (t: Throwable) {
+            status = "ERR " + t.javaClass.simpleName
+            ipcFail.incrementAndGet()
             lastError = "调用失败：${t.javaClass.simpleName}"
-            Log.e(TAG, "Binder 检测失败", t)
-            InferReply(emptyList(), 0f, 0f)
+            Log.e(TAG, "Binder 事务 #$seq 失败", t)
+            return empty
+        } finally {
+            val recv = SystemClock.elapsedRealtimeNanos()
+            callStartNs.set(0L)
+            if (status == "OK") ipcOk.incrementAndGet()
+            lastRec.set(
+                IpcRec(seq, sendWall, System.currentTimeMillis(), (recv - t0) / 1_000_000, enginePid, status)
+            )
         }
     }
 
-    override fun embed(chw: ByteArray, inputSize: Int): FloatArray {
-        val p = proxy ?: return FloatArray(512)
-        return try {
-            Trace.beginSection("FaceOS/binder-embed")
-            p.embed(chw, inputSize)
-        } catch (t: Throwable) {
-            lastError = "识别调用失败：${t.javaClass.simpleName}"
-            Log.e(TAG, "Binder 识别失败", t)
-            FloatArray(512)
-        } finally {
-            Trace.endSection()
+    override fun detect(chw: ByteArray, inputSize: Int, scale: Float): InferReply =
+        ipcWrap("FaceOS/binder-call", InferReply(emptyList(), 0f, 0f)) {
+            val p = proxy!!
+            val t0 = SystemClock.elapsedRealtimeNanos()
+            val raw = p.detect(chw, inputSize)
+            parse(raw, scale, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f)
+        }
+
+    override fun embed(chw: ByteArray, inputSize: Int): FloatArray =
+        ipcWrap("FaceOS/binder-embed", FloatArray(512)) { proxy!!.embed(chw, inputSize) }
+
+    override fun liveness(chw: ByteArray, inputSize: Int): FloatArray =
+        ipcWrap("FaceOS/binder-liveness", FloatArray(3)) { proxy!!.liveness(chw, inputSize) }
+
+    override fun ipcSnapshot(): String {
+        val r = lastRec.get()
+        val bound = if (proxy != null) "已连接 pid $enginePid" else "未连接"
+        return buildString {
+            append("IPC 通道 $bound · 请求 ${ipcSeq.get()} 次 · 成功 ${ipcOk.get()} · 失败 ${ipcFail.get()}")
+            append(" · 超时 ${ipcTimeout.get()} · 重连 $reconnectCount")
+            if (r != null) {
+                append("\n最近 #${r.seq} →pid ${r.pid} ")
+                append(fmtTime(r.sendWall)).append("→").append(fmtTime(r.recvWall))
+                append(" ${r.durMs}ms ").append(r.status)
+            }
+            if (lastError != null) append("\n异常：$lastError")
         }
     }
 
-    override fun liveness(chw: ByteArray, inputSize: Int): FloatArray {
-        val p = proxy ?: return FloatArray(3)
-        return try {
-            Trace.beginSection("FaceOS/binder-liveness")
-            p.liveness(chw, inputSize)
-        } catch (t: Throwable) {
-            lastError = "活体调用失败：${t.javaClass.simpleName}"
-            Log.e(TAG, "Binder 活体失败", t)
-            FloatArray(3)
-        } finally {
-            Trace.endSection()
-        }
+    private fun fmtTime(ms: Long): String {
+        val t = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+        return t.format(java.util.Date(ms))
     }
 
     override fun droppedCount(): Int = gate.droppedCount()
@@ -283,6 +363,13 @@ class RemoteEngine(
         private const val TAG = "RemoteEngine"
         /** 连续重连上限：超过就停下并如实报错，不再空转 */
         private const val MAX_RECONNECT = 20
+        /**
+         * 单次 Binder 事务的超时判据。
+         * 正常检测往返 40~90ms（含唤醒远端线程），给 10 倍余量：超过 1000ms 说明远端被挂住
+         * （GC 停顿、会话重建、被系统冻结），必须计入超时并在调试页暴露，而不是让延迟统计里
+         * 悄悄混进一个 3 秒的样本。
+         */
+        private const val IPC_TIMEOUT_MS = 1000L
     }
 }
 
@@ -329,8 +416,22 @@ class LocalEngine(
         }
         modelLoadMs = SystemClock.elapsedRealtime() - t0
         ready = det != null
+        // 模型加载失败要在界面上说清楚"哪个模型没起来"，而不是永远显示"模型加载中"
+        lastError = when {
+            det == null -> "检测模型加载失败（assets/models 缺失或算子不支持）"
+            rec == null -> "识别模型加载失败"
+            live == null -> "活体模型加载失败"
+            else -> null
+        }
         Log.i("LocalEngine", "单进程引擎就绪，三模型加载 ${modelLoadMs}ms，后端=${provider}")
     }
+
+    @Volatile
+    override var lastError: String? = null
+        private set
+
+    override fun ipcSnapshot(): String =
+        "单进程：推理在本进程内直调，无 Binder 事务（对照组的成本就在这里省掉了）"
 
     override fun release() {
         det?.close(); rec?.close(); live?.close()

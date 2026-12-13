@@ -36,6 +36,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -148,7 +151,7 @@ private fun DetectionPreview(
         // 这是把背压直接传导回生产者，比静默丢帧或静默吃内存都诚实。
         ThreadPoolExecutor(
             n, n, 0L, TimeUnit.MILLISECONDS,
-            ArrayBlockingQueue(8),
+            ArrayBlockingQueue(QUEUE_CAPACITY),
             { r -> Thread(r, "frame-worker").apply { isDaemon = true } },
             ThreadPoolExecutor.CallerRunsPolicy(),
         )
@@ -185,11 +188,14 @@ private fun DetectionPreview(
      * 既压掉抖动，也直接给出了"这个判定稳不稳"的量化依据（答辩问局限性就答这个）。
      */
     val liveHist = remember { ArrayList<Float>() }
+    /** 最近一帧可用的识别特征（已 L2 归一化）—— 供"手动注册/覆盖"按钮使用 */
+    val lastEmbRef = remember { java.util.concurrent.atomic.AtomicReference<FloatArray?>(null) }
     val dbgAlign = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val dbgLive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
 
     var faces by remember { mutableStateOf<List<DetectedFace>>(emptyList()) }
     var frameSize by remember { mutableStateOf(IntSize.Zero) }
+    var faceNote by remember { mutableStateOf("") }
     var stats by remember { mutableStateOf("绑定 :ai 推理进程…") }
     var verify by remember { mutableStateOf("识别：— ｜ 活体：—") }
     var verifyTs by remember { mutableStateOf(0L) }
@@ -203,7 +209,7 @@ private fun DetectionPreview(
             // 推理引擎未就绪时（典型场景：手动杀掉 :ai 进程），界面要明确告诉用户正在自愈，
             // 而不是留着上一帧的数字让人误判
             if (!client.ready) {
-                val why = (client as? RemoteEngine)?.lastError ?: "模型加载中"
+                val why = client.lastError ?: "模型加载中"
                 stats = "${client.modeName} · ${cfg.tag()} | 推理服务未就绪（$why），正在重连…"
             }
             kotlinx.coroutines.delay(400)
@@ -290,8 +296,9 @@ private fun DetectionPreview(
                     val norm = kotlin.math.sqrt(emb.sumOf { (it * it).toDouble() }).toFloat()
                     Log.i("FaceOS/dbg", "emb norm=$norm head=${emb.take(4)}")
                     if (norm > 1e-3f) {
+                        val q = unit(emb)
+                        lastEmbRef.set(q)
                         if (matcher.enrolledCount() == 0) {
-                            val q = unit(emb)
                             val consistent = enrollBuf.isNotEmpty() && enrollBuf.all { cos(it, q) > 0.55f }
                             if (enrollBuf.size >= 2 && consistent) {
                                 matcher.enroll("ID-1", q)
@@ -354,6 +361,11 @@ private fun DetectionPreview(
                 if (!apply) return@execute
                 frameSize = IntSize(imageW, imageH)
                 faces = reply.faces
+                // 多张人脸：本 App 明确只处理"面积最大的一张"（识别与活体都只吃一张脸），
+                // 但必须让用户知道画面里还有别人，否则会误以为漏检
+                faceNote = if (reply.faces.size > 1) {
+                    "检测到 ${reply.faces.size} 张脸 → 仅对最大一张做活体/识别"
+                } else ""
                 // 只有真的算出结果才刷新文字；结果保持一段时间，方便停下来截图取证
                 if (recMsg.isNotEmpty() || liveMsg.isNotEmpty()) {
                     verify = "$recMsg ｜ $liveMsg"
@@ -422,6 +434,7 @@ private fun DetectionPreview(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
+        val textMeasurer = rememberTextMeasurer()
         AndroidView(
             factory = { previewView },
             modifier = Modifier.fillMaxSize(),
@@ -449,6 +462,19 @@ private fun DetectionPreview(
                     size = Size(right - left, bottom - top),
                     style = Stroke(width = 3f),
                 )
+                // 5 个关键点（左眼/右眼/鼻尖/左嘴角/右嘴角）：同时证明"关键点解码"
+                // 与"对齐确实用了这 5 个点"，不是只画个框糊弄
+                for (k in 0 until 5) {
+                    val lx = dx + (iw - face.landmarks[k * 2]) * scale
+                    val ly = dy + face.landmarks[k * 2 + 1] * scale
+                    drawCircle(Color(0xFFFF5252), radius = 3.5f, center = Offset(lx, ly))
+                }
+                // 检置信度标在框左上角
+                val label = textMeasurer.measure(
+                    androidx.compose.ui.text.AnnotatedString("%.2f".format(face.score)),
+                    style = TextStyle(color = Color(0xFF00E676), fontSize = 9.sp),
+                )
+                drawText(label, topLeft = Offset(left, (top - label.size.height).coerceAtLeast(0f)))
             }
             } finally {
                 Trace.endSection()
@@ -481,7 +507,33 @@ private fun DetectionPreview(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Text(
-                text = "重置人脸库（当前 ${bankCount} 人，本地保存）",
+                text = "【注册】用最近一帧特征写入 ID-1（已有则覆盖）",
+                color = Color(0xFF69F0AE),
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .clickable {
+                        val f = lastEmbRef.get()
+                        verifyTs = SystemClock.elapsedRealtime()
+                        if (f == null) {
+                            verify = "识别：暂无可注册特征，请正对镜头 2 秒再点 ｜ 活体：—"
+                        } else {
+                            val existed = matcher.enrolledIds().contains("ID-1")
+                            matcher.enroll("ID-1", f)
+                            bankCount = matcher.enrolledCount()
+                            bankNote = ""
+                            verify = if (existed) {
+                                "识别：已覆盖 ID-1（重复注册=更新模板，不新增条目） ｜ 活体：—"
+                            } else {
+                                "识别：已注册 ID-1（手动注册，本地保存） ｜ 活体：—"
+                            }
+                        }
+                    },
+            )
+            Text(
+                text = "【删除】重置人脸库（当前 ${bankCount} 人，本地保存）",
                 color = Color(0xFFFF8A80),
                 fontSize = 10.sp,
                 modifier = Modifier
@@ -496,6 +548,17 @@ private fun DetectionPreview(
                         verify = "识别：人脸库已清空，下一张脸将建档为 ID-1 ｜ 活体：—"
                     },
             )
+            if (faceNote.isNotEmpty()) {
+                Text(
+                    text = faceNote,
+                    color = Color(0xFFFFD54F),
+                    fontSize = 9.sp,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .background(Color(0x99000000))
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                )
+            }
             // 库与模型的绑定关系要写在界面上：答辩时"凭什么说换档必须重建库"就看这一行
             Text(
                 text = buildString {
@@ -512,16 +575,27 @@ private fun DetectionPreview(
             )
         }
 
-        // 第 3 周：系统状态调试页（进程/线程/CPU/Semaphore 观测）
+        // 系统状态调试页（进程/线程/CPU/Semaphore/IPC 观测）
         SystemStatusPanel(
             mainPid = Process.myPid(),
             aiPid = client.enginePid,
             availablePermits = { gate.availablePermits() },
+            totalPermits = { gate.totalPermits() },
+            inFlight = { gate.inFlightCount() },
+            acceptedFrames = { gate.acceptedCount() },
             droppedFrames = { gate.droppedCount() },
+            workerInfo = {
+                "frame-worker 线程 ${workers.poolSize} · 活跃 ${workers.activeCount} · " +
+                    "队列 ${workers.queue.size}/${QUEUE_CAPACITY}（满则 CallerRuns 回压相机线程）"
+            },
+            ipcInfo = { client.ipcSnapshot() },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
 }
+
+/** 推理线程池的有界队列容量：一帧位图 4.9MB，8 帧≈39MB，再大就会在 q0 场景下顶到 OOM */
+private const val QUEUE_CAPACITY = 8
 
 /** L2 归一化：归一化之后余弦就等于点积，建档一致性检查只要点积即可 */
 private fun unit(v: FloatArray): FloatArray {

@@ -95,6 +95,11 @@ INT8 量化脚本 `tools/quantize_models.py`，用 `quantize_dynamic`（只量�
 **重要限制**：EdgeFace 量化后特征空间有偏移（余弦 0.916），所以 INT8 模式下**建档与匹配必须用同一个模型**，
 不能拿 FP32 建好的库去匹配 INT8 特征。
 
+这一点已经由程序强制保证，不依赖人记：`facebank.bin` 里写了指纹
+`<识别模型文件名>@<输入尺寸>`（例如 `edgeface_xxs_int8.onnx@112`）。
+换档后旧库指纹不匹配，加载时直接作废并删除，界面用黄字提示"人脸库来自 X，当前是 Y，已作废"，
+随后按 3 帧一致性门控自动重建。左下角常显当前库指纹，答辩可当场指着它解释。
+
 ### 4.1 活体模型的输入约定（踩过的坑，答辩必问）
 
 MiniFASNetV2 的权重本身没问题，喂错预处理会让它**退化成常数函数**：三类样本全部输出同一类 0.994。
@@ -143,11 +148,6 @@ INT8 屏幕回放那一组里同时混进了 4 帧本人真实人脸入镜（框
    而不是纯粹的材质特征 —— 翻拍手段升级（去摩尔纹、正对补光）就可能绕过。
 4. **只做单帧外观 + 5 帧中位数，没有动作配合**（眨眼、转头）与深度/红外信息，属于静默活体的固有上限。
 
-这一点已经由程序强制保证，不依赖人记：`facebank.bin` 里写了指纹
-`<识别模型文件名>@<输入尺寸>`（例如 `edgeface_xxs_int8.onnx@112`）。
-换档后旧库指纹不匹配，加载时直接作废并删除，界面用黄字提示"人脸库来自 X，当前是 Y，已作废"，
-随后按 3 帧一致性门控自动重建。左下角常显当前库指纹，答辩可当场指着它解释。
-
 ## 5. 架构
 
 ```
@@ -195,20 +195,52 @@ INT8 屏幕回放那一组里同时混进了 4 帧本人真实人脸入镜（框
 单进程 vs 双进程（fp32 / 4t / 320 / q1）：单进程往返 37ms、12fps、整机内存 371MB；
 双进程往返 22~39ms、13~14fps、主 286MB + AI 209MB。单进程省掉一次 Binder 往返，但内存全压在一个进程里。
 
+### 6.1 I/O 事件链（2026-12-13 异步流水线重抓，int8/4t/2proc/q1/det320/skip2）
+
+抓取方式（应用级区间必须用 `-a` 指定包名，否则 atrace 不会打开 ATRACE_TAG_APP）：
+
+```
+adb shell "atrace --async_start -b 8192 -a com.swu.ai.faceos sched am view"
+adb shell "am force-stop com.swu.ai.faceos"
+adb shell "am start -n com.swu.ai.faceos/.MainActivity"
+sleep 4
+adb shell "atrace --async_dump -o /data/local/tmp/tr.txt"
+adb shell "atrace --async_stop"
+```
+
+解析：`python tools/trace_analyze.py trace-app.txt trace-timeline-async.png trace-summary.csv`
+（各区间 P50/P95）+ `python tools/trace_chain.py trace-app.txt bench/trace-chain-async.csv`（把一帧的
+"采集→投递→推理→上屏"配成一条链，给出**等待时间**而不只是耗时）。168 帧统计：
+
+| 阶段 | 区间 | P50 | P95 | max |
+|---|---|---|---|---|
+| 转位图（相机线程） | `FaceOS/cam-frame` | 6.2ms | 11.8ms | 18.9ms |
+| 投递等待（排队 + 线程唤醒） | cam-frame 结束 → infer-frame 开始 | 0.3ms | 5.0ms | 11.8ms |
+| 工作线程总处理 | `FaceOS/infer-frame` | 88.3ms | 150.7ms | 233.2ms |
+| 其中预处理 | `FaceOS/preprocess` | 8.8ms | 17.4ms | 51.3ms |
+| 其中跨进程检测 | `FaceOS/binder-call` | 59.8ms | 88.7ms | 150.4ms |
+| 上屏等待（推理完 → 叠加层绘制） | infer-frame 结束 → `FaceOS/overlay` | 15.8ms | 26.9ms | 36.3ms |
+
+读法：投递等待只有 0.3ms，说明 q1 限流把队列压住了 —— 相机线程投进去，工作线程立刻接住，
+没有"帧在队列里等"。真正的大头是 Binder 检测（59.8ms，占工作线程 68%），
+上屏等待 15.8ms 是 Compose 重组 + SurfaceFlinger 合成的固定成本。
+另外 `FaceOS/overlay` 每次 0.75ms（779 次），画框本身不是瓶颈。
+
 关键源文件：
 
 | 文件 | 职责 |
 |---|---|
 | `ipc/IFaceInfer.aidl` | Binder 契约：detect / embed / liveness / servicePid / modelLoadMs / provider / crashForTest |
 | `ipc/FaceInferService.kt` | `android:process=":ai"`，三会话懒加载 + `infer-warmup` 具名预热线程；`ReentrantReadWriteLock` 保护会话（推理持读锁、configure 持写锁） |
-| `ipc/IInferEngine.kt` | `RemoteEngine`（Binder）与 `LocalEngine`（同进程）两种实现；断连自动重连，退避 300ms→3s、上限 20 次 |
-| `infer/EngineConfig.kt` | 量化/线程/后端/单双进程/限流/跳帧/输入尺寸，运行时从 SharedPreferences 读；`featureFingerprint()` 给库打指纹 |
-| `infer/FaceDetector.kt` | SCRFD 解码：`anchor center = grid*stride`、`bbox = distance2bbox`、NMS IoU 0.4 |
-| `infer/FaceAligner.kt` | 3 点仿射对齐 + 活体宽松裁剪 |
-| `infer/FaceMatcher.kt` | L2 归一 + 余弦；人脸库落盘 `files/facebank.bin`（原子改名 + 模型指纹） |
+| `ipc/IInferEngine.kt` | `RemoteEngine`（Binder）与 `LocalEngine`（同进程）两种实现；断连自动重连，退避 300ms→3s、上限 20 次；每个事务记编号/发送接收时间/PID/结果，1s 看门狗计超时 |
+| `infer/EngineConfig.kt` | 量化/线程/后端/单双进程/限流/跳帧/输入尺寸/活体输入约定，运行时从 SharedPreferences 读；`featureFingerprint()` 给库打指纹 |
+| `infer/FaceDetector.kt` | SCRFD 解码：`anchor center = grid*stride`、`bbox = distance2bbox`、置信度阈值 + NMS IoU 0.4 |
+| `infer/FaceAligner.kt` | 3 点仿射对齐 + 活体宽松裁剪（越界按画面短边截断） |
+| `infer/FaceMatcher.kt` | L2 归一 + 余弦；人脸库落盘 `files/facebank.bin`（原子改名 + 模型指纹）；`enroll` 同 id 覆盖 = 重复注册处理，`delete/clear` = 模板删除 |
 | `infer/Preprocessor.kt` | letterbox → CHW 字节；像素缓冲 ThreadLocal 复用 |
-| `schedule/FrameGate.kt` | Semaphore 在途许可，`permits<=0` 表示不限流（直通） |
-| `ui/CameraPreviewScreen.kt` | 实时链路：生产者/许可/线程池三层；活体 5 帧中位数、识别 3 帧建档门控、实测 fps |
+| `schedule/FrameGate.kt` | Semaphore 在途许可，`permits<=0` 表示不限流；同时计数在途/已进入/丢帧/许可总数 |
+| `ui/CameraPreviewScreen.kt` | 实时链路：生产者/许可/线程池三层；叠加层画框+5 关键点+置信度；手动注册/删除模板；多脸提示；活体 5 帧中位数、识别 3 帧建档门控、实测 fps |
+| `ui/SystemStatusPanel.kt` | 调试页：进程/线程/CPU/内存、Semaphore 与线程池队列、IPC 事务编号与收发时间 |
 | `bench/FpsMeter.kt` | 3 秒滑窗实测帧率（不是 `1000/耗时` 估算） |
 | `debug/ProcSampler.kt` | 直接读 `/proc/<pid>/{stat,status,task/*}`，1 秒刷新 |
 | `bench/BenchRunner.kt` | 固定输入基准，输出 CSV |
