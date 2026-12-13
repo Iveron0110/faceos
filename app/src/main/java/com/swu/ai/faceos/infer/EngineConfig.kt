@@ -27,11 +27,11 @@ data class EngineConfig(
     /** 模型输入尺寸（检测），用于分辨率对照 */
     val detInputSize: Int = InferConfig.DET_INPUT_SIZE,
     /**
-     * 活体输入约定：false = 0~1 RGB（旧实现，模型在本机恒判真人）；
-     * true = 0~255 BGR（按官方权重实测校正后的约定，官方样张上真人/翻拍可分）。
-     * 用 cfg 串里的 `lv255` 切换，便于同一份 APK 现场对照两种预处理。
+     * 活体输入约定：true = 0~255 BGR（**默认**，与权重训练分布一致，三类样本可分）；
+     * false = 0~1 RGB（旧实现，模型在本机恒判真人，仅留作现场对照误判样例）。
+     * 用 cfg 串里的 `lv01` 可切回旧约定。
      */
-    val livenessRaw: Boolean = false,
+    val livenessRaw: Boolean = true,
 ) {
     /** 用于 CSV 与界面标注的短标签 */
     fun tag(): String = buildString {
@@ -42,7 +42,7 @@ data class EngineConfig(
         append("_q").append(inFlight)
         append("_det").append(detInputSize)
         if (detectEvery > 1) append("_skip").append(detectEvery)
-        if (livenessRaw) append("_lv255")
+        if (livenessRaw) append("_lv255") else append("_lv01")
     }
 
     fun detModelPath(): String =
@@ -92,7 +92,7 @@ object EngineSettings {
             inFlight = p.getInt(K_INFLIGHT, 1),
             detectEvery = p.getInt(K_SKIP, 2),
             detInputSize = p.getInt(K_DETSIZE, InferConfig.DET_INPUT_SIZE),
-            livenessRaw = p.getBoolean(K_LVRAW, false),
+            livenessRaw = p.getBoolean(K_LVRAW, true),
         )
     }
 

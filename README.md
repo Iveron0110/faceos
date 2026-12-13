@@ -90,7 +90,7 @@ INT8 量化脚本 `tools/quantize_models.py`，用 `quantize_dynamic`（只量�
 |---|---|---|---|---|
 | SCRFD | 2466KB | 692KB | 28% | 同一张脸 框 IoU 0.9799，置信度差 0.0015 |
 | EdgeFace | 5003KB | 1558KB | 31% | 与 FP32 的 embedding 余弦 0.916 |
-| MiniFASNet | 1703KB | 556KB | 33% | 真人置信度 99.39% → 99.72% |
+| MiniFASNet | 1703KB | 556KB | 33% | 真人概率中位 0.9967 → 0.9711，翻拍仍为 0 |
 
 **重要限制**：EdgeFace 量化后特征空间有偏移（余弦 0.916），所以 INT8 模式下**建档与匹配必须用同一个模型**，
 不能拿 FP32 建好的库去匹配 INT8 特征。
