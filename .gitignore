@@ -41,3 +41,9 @@ local.properties
 # 基准批量跑批的逐次明细（体量大、可由 bench_summary.csv 复现），只入库汇总表
 /bench/bench_*_12*.csv
 
+
+# 官方参考权重/样张（第三方二进制，用 tools/export_liveness.py 现取）
+/tools/liveness_ref/*.pth
+/tools/liveness_ref/*.onnx
+/tools/liveness_ref/*.jpg
+/bench/*.png

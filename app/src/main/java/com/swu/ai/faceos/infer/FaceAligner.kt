@@ -62,6 +62,11 @@ object FaceAligner {
     /**
      * 活体输入：以人脸中心为心、边长 = 框宽 × cropScale 的正方形，缩放到 size×size。
      * MiniFASNet 训练时就是这个"宽松裁剪"，框贴太紧反而判不出翻拍。
+     *
+     * 【为什么要收缩】自拍场景里人脸几乎占满画面（框高 470px、画面高 960px），
+     * 2.7 倍一放就是 1280px 的正方形，四周全是画出来的黑边。实测这种"人脸只占中间、
+     * 周围一大圈纯黑"的输入会被判成翻拍（真人 p=0.0000）；把边长压到画面内、让脸
+     * 真正填满输入后，同一张脸 p=0.9996。所以边长生出画面时按画面短边截断。
      */
     fun cropForLiveness(
         src: Bitmap,
@@ -71,11 +76,13 @@ object FaceAligner {
     ): Bitmap {
         val cx = (face.x1 + face.x2) / 2f
         val cy = (face.y1 + face.y2) / 2f
-        val side = max(face.x2 - face.x1, face.y2 - face.y1) * cropScale
-        val half = side / 2f
-        // 方形区域允许越界：越界部分画成黑边，模型对黑边不敏感
-        val sx = cx - half
-        val sy = cy - half
+        val side = min(
+            max(face.x2 - face.x1, face.y2 - face.y1) * cropScale,
+            min(src.width, src.height).toFloat(),
+        )
+        // 正方形必须整块落在画面内：中心可以偏，但不许把黑边喂给模型
+        val sx = (cx - side / 2f).coerceIn(0f, (src.width - side).coerceAtLeast(0f))
+        val sy = (cy - side / 2f).coerceIn(0f, (src.height - side).coerceAtLeast(0f))
         val matrix = Matrix()
         matrix.postTranslate(-sx, -sy)
         matrix.postScale(size / side, size / side)
@@ -87,12 +94,19 @@ object FaceAligner {
         }
     }
 
-    /** 框裁剪范围（用于调试可视化） */
-    fun livenessRect(face: DetectedFace, cropScale: Float = InferConfig.LIVENESS_CROP_SCALE): FloatArray {
+    /** 框裁剪范围（用于调试可视化），与 [cropForLiveness] 同一套截断规则 */
+    fun livenessRect(
+        face: DetectedFace,
+        cropScale: Float = InferConfig.LIVENESS_CROP_SCALE,
+        srcW: Int = Int.MAX_VALUE,
+        srcH: Int = Int.MAX_VALUE,
+    ): FloatArray {
         val cx = (face.x1 + face.x2) / 2f
         val cy = (face.y1 + face.y2) / 2f
-        val half = max(face.x2 - face.x1, face.y2 - face.y1) * cropScale / 2f
-        return floatArrayOf(cx - half, cy - half, cx + half, cy + half)
+        val side = min(max(face.x2 - face.x1, face.y2 - face.y1) * cropScale, min(srcW, srcH).toFloat())
+        val sx = (cx - side / 2f).coerceIn(0f, (srcW - side).coerceAtLeast(0f))
+        val sy = (cy - side / 2f).coerceIn(0f, (srcH - side).coerceAtLeast(0f))
+        return floatArrayOf(sx, sy, sx + side, sy + side)
     }
 
     /** 取面积最大的人脸（识别只认最近的那个人） */

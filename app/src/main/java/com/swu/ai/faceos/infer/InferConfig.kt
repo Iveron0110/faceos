@@ -26,10 +26,19 @@ object InferConfig {
     const val LIVENESS_CROP_SCALE = 2.7f
 
     /**
-     * 本 ONNX 权重里"真人"的类别下标（离线实测：真脸 logits≈[-3.70,-0.79,4.49]，softmax 第 2 类 0.994）。
-     * 官方仓库是 1，这个导出权重不是 —— UI 与推理必须都用这个常量，别再各写各的。
+     * 旧输入约定（0~1 RGB）下"真人"的类别下标。
+     *
+     * 2026-12-09 三类样本（真人 / 纸质证件照 / 屏幕回放）实测：该约定下三类输出
+     * 全部落在下标 2、概率都是 0.994 左右 —— 等于恒判真人。
+     * 用官方 2.7_80x80_MiniFASNetV2.pth 重新导出、在官方样张（T 真人 / F 翻拍）上扫描
+     * 尺度与通道序后确认：权重训练时吃的是 **0~255 的 BGR**（conv1 的 BN running_var 均值 923，
+     * 也印证激活量级按 0~255 标定），此时真人类 = 下标 1。
+     * 所以本常量只服务旧的 0~1 路径；0~255 BGR 路径用 [LIVENESS_REAL_INDEX_RAW]。
      */
     const val LIVENESS_REAL_INDEX = 2
+
+    /** 0~255 BGR 输入约定下的"真人"类别下标（见 [LIVENESS_REAL_INDEX] 的复测记录） */
+    const val LIVENESS_REAL_INDEX_RAW = 1
 
     /** ONNX Runtime CPU EP 线程数 = 大核数 */
     const val INTRA_OP_THREADS = 4

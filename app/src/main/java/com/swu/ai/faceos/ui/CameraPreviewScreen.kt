@@ -324,7 +324,7 @@ private fun DetectionPreview(
                     crop.recycle()
                     val p = client.liveness(chw, InferConfig.LIVENESS_INPUT_SIZE)
                     Log.i("FaceOS/dbg", "live scores=${p.toList()} face=$face")
-                    val real = p.getOrElse(InferConfig.LIVENESS_REAL_INDEX) { 0f }
+                    val real = p.getOrElse(if (cfg.livenessRaw) 1 else InferConfig.LIVENESS_REAL_INDEX) { 0f }
                     // 单帧 → 5 帧中位数 + 一致率：压抖动，同时给出"判定有多稳"
                     val (median, agree, n) = synchronized(liveHist) {
                         liveHist.add(real)

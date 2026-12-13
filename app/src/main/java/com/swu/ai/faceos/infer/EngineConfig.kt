@@ -26,6 +26,12 @@ data class EngineConfig(
     val detectEvery: Int = 2,
     /** 模型输入尺寸（检测），用于分辨率对照 */
     val detInputSize: Int = InferConfig.DET_INPUT_SIZE,
+    /**
+     * 活体输入约定：false = 0~1 RGB（旧实现，模型在本机恒判真人）；
+     * true = 0~255 BGR（按官方权重实测校正后的约定，官方样张上真人/翻拍可分）。
+     * 用 cfg 串里的 `lv255` 切换，便于同一份 APK 现场对照两种预处理。
+     */
+    val livenessRaw: Boolean = false,
 ) {
     /** 用于 CSV 与界面标注的短标签 */
     fun tag(): String = buildString {
@@ -36,6 +42,7 @@ data class EngineConfig(
         append("_q").append(inFlight)
         append("_det").append(detInputSize)
         if (detectEvery > 1) append("_skip").append(detectEvery)
+        if (livenessRaw) append("_lv255")
     }
 
     fun detModelPath(): String =
@@ -73,6 +80,7 @@ object EngineSettings {
     const val K_INFLIGHT = "inFlight"
     const val K_SKIP = "detectEvery"
     const val K_DETSIZE = "detInputSize"
+    const val K_LVRAW = "livenessRaw"
 
     fun load(ctx: Context): EngineConfig {
         val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
@@ -84,6 +92,7 @@ object EngineSettings {
             inFlight = p.getInt(K_INFLIGHT, 1),
             detectEvery = p.getInt(K_SKIP, 2),
             detInputSize = p.getInt(K_DETSIZE, InferConfig.DET_INPUT_SIZE),
+            livenessRaw = p.getBoolean(K_LVRAW, false),
         )
     }
 
@@ -96,6 +105,7 @@ object EngineSettings {
             .putInt(K_INFLIGHT, cfg.inFlight)
             .putInt(K_SKIP, cfg.detectEvery)
             .putInt(K_DETSIZE, cfg.detInputSize)
+            .putBoolean(K_LVRAW, cfg.livenessRaw)
             .apply()
     }
 
@@ -118,8 +128,11 @@ object EngineSettings {
                     c = c.copy(detInputSize = tok.drop(3).toInt())
                 tok.startsWith("skip") && tok.drop(4).toIntOrNull() != null ->
                     c = c.copy(detectEvery = tok.drop(4).toInt())
+                tok == "lv255" -> c = c.copy(livenessRaw = true)
+                tok == "lv01" -> c = c.copy(livenessRaw = false)
             }
         }
         return c
     }
 }
+
