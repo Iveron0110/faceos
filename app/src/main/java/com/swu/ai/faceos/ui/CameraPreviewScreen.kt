@@ -17,7 +17,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
@@ -31,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -38,6 +41,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -59,6 +64,12 @@ import com.swu.ai.faceos.ipc.IInferEngine
 import com.swu.ai.faceos.ipc.LocalEngine
 import com.swu.ai.faceos.ipc.RemoteEngine
 import com.swu.ai.faceos.schedule.FrameGate
+import com.swu.ai.faceos.ui.theme.Chip
+import com.swu.ai.faceos.ui.theme.Divider
+import com.swu.ai.faceos.ui.theme.GlassCard
+import com.swu.ai.faceos.ui.theme.Ios
+import com.swu.ai.faceos.ui.theme.PillButton
+import com.swu.ai.faceos.ui.theme.StatCell
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -98,7 +109,12 @@ fun CameraPreviewScreen(
         if (!granted) permissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
-    Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Ios.cardBg.copy(alpha = 0.92f)),
+        contentAlignment = Alignment.Center,
+    ) {
         if (granted) {
             DetectionPreview(
                 lifecycleOwner = lifecycleOwner,
@@ -106,10 +122,20 @@ fun CameraPreviewScreen(
                 crashAiAfterMs = crashAiAfterMs,
             )
         } else {
-            Text(
-                text = "需要相机权限才能进行人脸检测",
-                modifier = Modifier.padding(24.dp),
-            )
+            GlassCard(modifier = Modifier.padding(32.dp), padding = 22) {
+                Text("需要相机权限", color = Ios.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "前置摄像头用于实时人脸检测、识别与活体判定，画面与特征全程不出设备。",
+                    color = Ios.label,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+                Row(modifier = Modifier.padding(top = 14.dp)) {
+                    PillButton(text = "去授权", filled = true) {
+                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                }
+            }
         }
     }
 }
@@ -124,8 +150,9 @@ private fun DetectionPreview(
 
     val previewView = remember {
         PreviewView(context).apply {
-            // FIT_CENTER：预览整幅显示不做裁切，叠加坐标系才能和图像一一对应
-            scaleType = PreviewView.ScaleType.FIT_CENTER
+            // FILL_CENTER：预览铺满整屏并居中裁切（iPhone 相机观感）。叠加层用 max 比例同步裁切，
+            // 保证框与人脸仍然一一对应；FIT_CENTER 会留黑边，界面不够"满"。
+            scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
     }
@@ -197,6 +224,17 @@ private fun DetectionPreview(
     var frameSize by remember { mutableStateOf(IntSize.Zero) }
     var faceNote by remember { mutableStateOf("") }
     var stats by remember { mutableStateOf("绑定 :ai 推理进程…") }
+    // 界面展示用的拆分指标（stats 仍是给调试页/日志看的整串文本）
+    var mRt by remember { mutableStateOf(0) }
+    var mSvc by remember { mutableStateOf(0) }
+    var mPrep by remember { mutableStateOf(0L) }
+    var mP50 by remember { mutableStateOf(0L) }
+    var mP95 by remember { mutableStateOf(0L) }
+    var mFps by remember { mutableStateOf(0) }
+    var mDrop by remember { mutableStateOf(0) }
+    var mFaces by remember { mutableStateOf(0) }
+    var mCount by remember { mutableStateOf(0) }
+    var notReady by remember { mutableStateOf("") }
     var verify by remember { mutableStateOf("识别：— ｜ 活体：—") }
     var verifyTs by remember { mutableStateOf(0L) }
     var bankCount by remember { mutableStateOf(matcher.enrolledCount()) }
@@ -210,7 +248,10 @@ private fun DetectionPreview(
             // 而不是留着上一帧的数字让人误判
             if (!client.ready) {
                 val why = client.lastError ?: "模型加载中"
-                stats = "${client.modeName} · ${cfg.tag()} | 推理服务未就绪（$why），正在重连…"
+                notReady = "推理服务未就绪（$why），正在重连…"
+                stats = "${client.modeName} · ${cfg.tag()} | $notReady"
+            } else {
+                notReady = ""
             }
             kotlinx.coroutines.delay(400)
         }
@@ -235,7 +276,7 @@ private fun DetectionPreview(
     val shownVerify = when {
         ageMs < 3_000L -> verify
         ageMs < 60_000L && verifyTs > 0L -> "$verify（最近一次）"
-        else -> "识别：未检测到人脸 ｜ 活体：—"
+        else -> "识别：未检测 ｜ 活体：—"
     }
 
     val controller = remember {
@@ -379,6 +420,15 @@ private fun DetectionPreview(
                     "主 ${Process.myPid()} / " +
                     (if (client.isRemote) "AI ${client.enginePid}" else "AI 同进程") +
                     " | 丢帧 ${gate.droppedCount()}"
+                mRt = reply.roundTripMs.toInt()
+                mSvc = reply.serviceMs.toInt()
+                mPrep = prepMs
+                mP50 = snapshot.p50Ms
+                mP95 = snapshot.p95Ms
+                mFps = fps.toInt()
+                mDrop = gate.droppedCount()
+                mFaces = reply.faces.size
+                mCount = snapshot.count
             }
         } finally {
             Trace.endSection()
@@ -446,7 +496,8 @@ private fun DetectionPreview(
             if (iw == 0 || ih == 0) return@Canvas
             Trace.beginSection("FaceOS/overlay")
             try {
-            val scale = min(size.width / iw.toFloat(), size.height / ih.toFloat())
+            // 与 PreviewView.FILL_CENTER 一致：取 max 比例铺满后居中裁切，框才贴得住脸
+            val scale = maxOf(size.width / iw.toFloat(), size.height / ih.toFloat())
             val dx = (size.width - iw * scale) / 2f
             val dy = (size.height - ih * scale) / 2f
 
@@ -456,65 +507,148 @@ private fun DetectionPreview(
                 val right = dx + (iw - face.x1) * scale
                 val top = dy + face.y1 * scale
                 val bottom = dy + face.y2 * scale
-                drawRect(
-                    color = Color(0xFF00E676),
+                // 圆角描边：比直角框更像系统相机的人脸框
+                drawRoundRect(
+                    color = Color(0xFF30D158),
                     topLeft = Offset(left, top),
                     size = Size(right - left, bottom - top),
-                    style = Stroke(width = 3f),
+                    cornerRadius = CornerRadius(14f, 14f),
+                    style = Stroke(width = 2.5f),
                 )
                 // 5 个关键点（左眼/右眼/鼻尖/左嘴角/右嘴角）：同时证明"关键点解码"
                 // 与"对齐确实用了这 5 个点"，不是只画个框糊弄
                 for (k in 0 until 5) {
                     val lx = dx + (iw - face.landmarks[k * 2]) * scale
                     val ly = dy + face.landmarks[k * 2 + 1] * scale
-                    drawCircle(Color(0xFFFF5252), radius = 3.5f, center = Offset(lx, ly))
+                    // 白点 + 深色描边，压在皮肤上也看得清（原来的红点太跳）
+                    drawCircle(Color(0xCC000000), radius = 5f, center = Offset(lx, ly))
+                    drawCircle(Color(0xEBFFFFFF), radius = 3f, center = Offset(lx, ly))
                 }
-                // 检置信度标在框左上角
+                // 置信度做成框左上角的小胶囊
                 val label = textMeasurer.measure(
                     androidx.compose.ui.text.AnnotatedString("%.2f".format(face.score)),
-                    style = TextStyle(color = Color(0xFF00E676), fontSize = 9.sp),
+                    style = TextStyle(color = Color.White, fontSize = 9.sp),
                 )
-                drawText(label, topLeft = Offset(left, (top - label.size.height).coerceAtLeast(0f)))
+                val padH = 6f
+                val padV = 3f
+                val lw = label.size.width + padH * 2
+                val lh = label.size.height + padV * 2
+                val ly = (top - lh - 4f).coerceAtLeast(0f)
+                drawRoundRect(
+                    color = Color(0xE630D158),
+                    topLeft = Offset(left, ly),
+                    size = Size(lw, lh),
+                    cornerRadius = CornerRadius(lh / 2f, lh / 2f),
+                )
+                drawText(label, topLeft = Offset(left + padH, ly + padV))
             }
             } finally {
                 Trace.endSection()
             }
         }
 
+        // ── 顶部信息卡（iOS 风格：毛玻璃卡片 + 大号数字 + 胶囊标签）──
         Column(
             modifier = Modifier
-                .align(Alignment.TopStart)
+                .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(8.dp)
+                .padding(horizontal = 12.dp)
+                .padding(top = 6.dp)
+                .fillMaxWidth(),
         ) {
-            Text(
-                text = stats,
-                color = Color(0xFFFFEB3B),
-                fontSize = 9.sp,
-                maxLines = 4,
-                modifier = Modifier
-                    .background(Color(0x99000000))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-            Text(
-                text = shownVerify,
-                color = Color(0xFF80D8FF),
-                fontSize = 11.sp,
-                maxLines = 2,
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .background(Color(0xCC000000))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-            Text(
-                text = "【注册】用最近一帧特征写入 ID-1（已有则覆盖）",
-                color = Color(0xFF69F0AE),
-                fontSize = 10.sp,
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .background(Color(0xCC000000))
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                    .clickable {
+            val parts = shownVerify.split(" ｜ ")
+            val recLine = parts.getOrElse(0) { "" }.removePrefix("识别：")
+            val liveLine = parts.getOrElse(1) { "—" }.removePrefix("活体：")
+            val recColor = when {
+                recLine.contains("陌生人") -> Ios.warning
+                recLine.contains("未检测") || recLine.startsWith("—") -> Ios.label
+                recLine.contains("不完整") || recLine.contains("暂无可注册") -> Ios.warning
+                recLine.contains("ID-1") -> Ios.text
+                else -> Ios.text
+            }
+            val liveColor = when {
+                liveLine.contains("翻拍") -> Ios.danger
+                liveLine.contains("真人") -> Ios.success
+                else -> Ios.label
+            }
+
+            GlassCard(modifier = Modifier.fillMaxWidth(), padding = 16) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "FaceOS",
+                            color = Ios.text,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "端侧人脸识别 · 静默活体",
+                            color = Ios.label,
+                            fontSize = 9.5.sp,
+                            modifier = Modifier.padding(top = 1.dp),
+                        )
+                    }
+                    Chip(if (client.isRemote) "双进程" else "单进程", tint = Ios.text.copy(alpha = 0.9f))
+                    Chip(
+                        if (cfg.quantized) "INT8" else "FP32",
+                        tint = Ios.text.copy(alpha = 0.9f),
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                }
+                Divider()
+                Row {
+                    Column(Modifier.weight(1.15f)) {
+                        Text("识别", color = Ios.label, fontSize = 9.sp)
+                        Text(
+                            recLine.ifEmpty { "—" },
+                            color = recColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Column(Modifier.weight(0.85f)) {
+                        Text("活体", color = Ios.label, fontSize = 9.sp)
+                        Text(
+                            liveLine,
+                            color = liveColor,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Divider()
+                Row {
+                    StatCell("往返", mRt.toString(), "ms", modifier = Modifier.weight(1f))
+                    StatCell("P95", mP95.toString(), "ms", modifier = Modifier.weight(1f))
+                    StatCell("实测", mFps.toString(), "fps", modifier = Modifier.weight(1f))
+                    StatCell("丢弃", mDrop.toString(), "帧", tint = Ios.label, modifier = Modifier.weight(1f))
+                }
+                if (notReady.isNotEmpty()) {
+                    Text(
+                        notReady,
+                        color = Ios.warning,
+                        fontSize = 9.sp,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+                if (faceNote.isNotEmpty()) {
+                    Text(
+                        faceNote,
+                        color = Ios.warning,
+                        fontSize = 9.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                Row(modifier = Modifier.padding(top = 12.dp)) {
+                    PillButton(
+                        text = "注册 / 覆盖 ID-1",
+                        filled = true,
+                        modifier = Modifier.weight(1f),
+                    ) {
                         val f = lastEmbRef.get()
                         verifyTs = SystemClock.elapsedRealtime()
                         if (f == null) {
@@ -525,57 +659,41 @@ private fun DetectionPreview(
                             bankCount = matcher.enrolledCount()
                             bankNote = ""
                             verify = if (existed) {
-                                "识别：已覆盖 ID-1（重复注册=更新模板，不新增条目） ｜ 活体：—"
+                                "识别：已覆盖 ID-1（重复注册=更新模板） ｜ 活体：—"
                             } else {
-                                "识别：已注册 ID-1（手动注册，本地保存） ｜ 活体：—"
+                                "识别：已注册 ID-1（本地保存） ｜ 活体：—"
                             }
                         }
-                    },
-            )
-            Text(
-                text = "【删除】重置人脸库（当前 ${bankCount} 人，本地保存）",
-                color = Color(0xFFFF8A80),
-                fontSize = 10.sp,
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .background(Color(0xCC000000))
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                    .clickable {
+                    }
+                    PillButton(
+                        text = "删除模板（$bankCount）",
+                        filled = false,
+                        tint = Ios.danger,
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .weight(0.72f),
+                    ) {
                         matcher.clear()
                         bankCount = 0
                         bankNote = ""
                         verifyTs = 0L
                         verify = "识别：人脸库已清空，下一张脸将建档为 ID-1 ｜ 活体：—"
-                    },
-            )
-            if (faceNote.isNotEmpty()) {
+                    }
+                }
                 Text(
-                    text = faceNote,
-                    color = Color(0xFFFFD54F),
-                    fontSize = 9.sp,
-                    modifier = Modifier
-                        .padding(top = 2.dp)
-                        .background(Color(0x99000000))
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    text = buildString {
+                        append("库指纹 ${cfg.featureFingerprint()}")
+                        if (bankNote.isNotEmpty()) append("\n$bankNote")
+                    },
+                    color = if (bankNote.isEmpty()) Ios.labelDim else Ios.warning,
+                    fontSize = 8.sp,
+                    maxLines = 3,
+                    modifier = Modifier.padding(top = 8.dp),
                 )
             }
-            // 库与模型的绑定关系要写在界面上：答辩时"凭什么说换档必须重建库"就看这一行
-            Text(
-                text = buildString {
-                    append("库指纹 ${cfg.featureFingerprint()}")
-                    if (bankNote.isNotEmpty()) append("\n$bankNote")
-                },
-                color = if (bankNote.isEmpty()) Color(0xFF9E9E9E) else Color(0xFFFFD54F),
-                fontSize = 8.sp,
-                maxLines = 3,
-                modifier = Modifier
-                    .padding(top = 2.dp)
-                    .background(Color(0x99000000))
-                    .padding(horizontal = 6.dp, vertical = 3.dp),
-            )
         }
 
-        // 系统状态调试页（进程/线程/CPU/Semaphore/IPC 观测）
+        // ── 底部系统状态面板 ──
         SystemStatusPanel(
             mainPid = Process.myPid(),
             aiPid = client.enginePid,
@@ -584,10 +702,9 @@ private fun DetectionPreview(
             inFlight = { gate.inFlightCount() },
             acceptedFrames = { gate.acceptedCount() },
             droppedFrames = { gate.droppedCount() },
-            workerInfo = {
-                "frame-worker 线程 ${workers.poolSize} · 活跃 ${workers.activeCount} · " +
-                    "队列 ${workers.queue.size}/${QUEUE_CAPACITY}（满则 CallerRuns 回压相机线程）"
-            },
+            queueSize = { workers.queue.size },
+            poolSize = { workers.poolSize },
+            activeWorkers = { workers.activeCount },
             ipcInfo = { client.ipcSnapshot() },
             modifier = Modifier.align(Alignment.BottomCenter),
         )

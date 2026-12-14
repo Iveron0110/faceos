@@ -1,8 +1,10 @@
 package com.swu.ai.faceos.ui
 
 import android.os.SystemClock
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -14,23 +16,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.swu.ai.faceos.debug.ProcSampler
+import com.swu.ai.faceos.ui.theme.Chip
+import com.swu.ai.faceos.ui.theme.Divider
+import com.swu.ai.faceos.ui.theme.GlassCard
+import com.swu.ai.faceos.ui.theme.Ios
 import kotlinx.coroutines.delay
 
 /**
- * 系统状态调试页（叠加在预览底部，每秒刷新一次）。
+ * 系统状态调试页（底部卡片，1 秒刷新，可收起）。
  *
- * 观测项直接对应实验要求"操作系统机制展示界面"：
- *   进程维度：主进程 / :ai 进程的 PID、线程数、CPU 占用率、常驻内存（VmRSS）
- *   线程维度：:ai 进程内 CPU 占用最高的几个线程（能看到 ONNX Runtime 的 worker 与 binder 线程）
- *   IPC  维度：绑定状态、远端 PID、请求/成功/失败/超时/重连计数、最近一次事务的
- *             编号与发送→接收时间（要求里的"记录请求编号、发送/接收时间、PID、异常状态"）
- *   同步维度：Semaphore 许可（可用/总数）、在途任务、已进入流水线的帧数、丢帧数、
- *             推理线程池的线程数/活跃数/队列长度 —— 满足"至少三项动态状态"
+ * 观测项对应实验要求"操作系统机制展示界面"：
+ *   进程维度：主进程 / :ai 进程的 PID、线程数、CPU 占用、常驻内存（VmRSS）
+ *   线程维度：:ai 进程内 CPU 占用最高的几个线程（ORT worker、binder、warmup 一目了然）
+ *   IPC  维度：绑定状态、远端 PID、请求/成功/失败/超时/重连计数、最近一次事务的编号与收发时间
+ *   同步维度：Semaphore 许可（可用/总数）、在途、已进入、丢帧，以及推理线程池的活跃数与队列长度
+ *
+ * 视觉上做成 iOS 的"底部面板"：标题栏常显摘要，点一下展开全部细节。
  */
 @Composable
 fun SystemStatusPanel(
@@ -41,12 +47,20 @@ fun SystemStatusPanel(
     inFlight: () -> Int,
     acceptedFrames: () -> Int,
     droppedFrames: () -> Int,
-    workerInfo: () -> String,
+    queueSize: () -> Int,
+    poolSize: () -> Int,
+    activeWorkers: () -> Int,
     ipcInfo: () -> String,
     modifier: Modifier = Modifier,
 ) {
-    var procText by remember { mutableStateOf("采集 /proc 中…") }
-    var syncText by remember { mutableStateOf("") }
+    var expanded by remember { mutableStateOf(false) }
+    var mainLine by remember { mutableStateOf("采集中…") }
+    var aiLine by remember { mutableStateOf("采集中…") }
+    var threadLines by remember { mutableStateOf(listOf<String>()) }
+    var syncLine by remember { mutableStateOf("—") }
+    var poolLine by remember { mutableStateOf("—") }
+    var ipcText by remember { mutableStateOf("连接中…") }
+    var summary by remember { mutableStateOf("采集中…") }
 
     LaunchedEffect(aiPid) {
         var lastWall = SystemClock.elapsedRealtime()
@@ -64,44 +78,99 @@ fun SystemStatusPanel(
             lastMain = main?.cpuTicks ?: lastMain
             lastAi = ai?.cpuTicks ?: lastAi
 
-            val topThreads = ProcSampler.threads(aiPid, limit = 6)
+            val topThreads = ProcSampler.threads(aiPid, limit = 5)
             val threadBase = topThreads.fold(0L) { acc, t -> acc + t.cpuTicks }
 
-            procText = buildString {
-                appendLine("── 系统状态（/proc 采样，1s 刷新）──")
-                appendLine(
-                    "主进程 ${main?.pid ?: mainPid}  线程 ${main?.threads ?: 0}  " +
-                        "CPU ${"%.0f".format(mainCpu)}%(累计)  内存 ${(main?.rssKb ?: 0L) / 1024} MB"
-                )
-                appendLine(
-                    "AI 进程 ${ai?.pid ?: aiPid}  线程 ${ai?.threads ?: 0}  " +
-                        "CPU ${"%.0f".format(aiCpu)}%(累计)  内存 ${(ai?.rssKb ?: 0L) / 1024} MB"
-                )
-                topThreads.forEach { t ->
-                    val pct = if (threadBase > 0) t.cpuTicks * 100.0 / threadBase else 0.0
-                    appendLine("  · ${t.name} tid ${t.tid}  占本进程 ${"%.0f".format(pct)}%")
-                }
-                append("${ipcInfo()}")
+            mainLine = "PID ${main?.pid ?: mainPid} · ${main?.threads ?: 0} 线程 · CPU ${"%.0f".format(mainCpu)}% · ${(main?.rssKb ?: 0L) / 1024} MB"
+            aiLine = "PID ${ai?.pid ?: aiPid} · ${ai?.threads ?: 0} 线程 · CPU ${"%.0f".format(aiCpu)}% · ${(ai?.rssKb ?: 0L) / 1024} MB"
+            threadLines = topThreads.map { t ->
+                val pct = if (threadBase > 0) t.cpuTicks * 100.0 / threadBase else 0.0
+                "${t.name}  ${"%.0f".format(pct)}%"
             }
-            syncText = "── 同步与队列（生产/消费）──\n" +
-                "Semaphore ${if (availablePermits() < 0) "不限流" else "${availablePermits()}/${totalPermits()}"}" +
-                " · 在途 ${inFlight()} · 已进入 ${acceptedFrames()} · 丢帧 ${droppedFrames()}\n" +
-                workerInfo()
+            val permits = availablePermits()
+            val permitText = if (permits < 0) "不限流" else "$permits/${totalPermits()}"
+            syncLine = "许可 $permitText · 在途 ${inFlight()} · 已进入 ${acceptedFrames()} · 丢帧 ${droppedFrames()}"
+            poolLine = "frame-worker ${poolSize()} · 活跃 ${activeWorkers()} · 队列 ${queueSize()}/8"
+            ipcText = ipcInfo()
+            summary = "主 ${main?.pid ?: mainPid} · AI ${ai?.pid ?: aiPid} · 队列 ${queueSize()}/8 · 丢帧 ${droppedFrames()}"
             delay(1000)
         }
     }
 
-    Column(
+    GlassCard(
         modifier = modifier
             .navigationBarsPadding()
-            .padding(8.dp)
-            .background(Color(0xCC000000))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.Start,
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 10.dp)
+            .fillMaxWidth(),
+        padding = 14,
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("系统状态", color = Ios.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Chip("1s 实时")
+                Text(
+                    if (expanded) "收起" else "展开",
+                    color = Ios.accent,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+        }
+        if (!expanded) {
+            Text(
+                summary,
+                color = Ios.label,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(top = 6.dp),
+                maxLines = 1,
+            )
+            return@GlassCard
+        }
+        Divider()
+        SectionLabel("进程")
+        MonoRow("主进程", mainLine)
+        MonoRow("AI 进程", aiLine)
+        Divider()
+        SectionLabel("线程 · :ai 占用前 5")
+        if (threadLines.isEmpty()) MonoRow("", "采样中…") else threadLines.forEach { MonoRow("", it) }
+        Divider()
+        SectionLabel("同步与队列")
+        MonoRow("Semaphore", syncLine)
+        MonoRow("线程池", poolLine)
+        Divider()
+        SectionLabel("IPC 通道")
+        ipcText.split("\n").forEach { MonoRow("", it) }
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text,
+        color = Ios.labelDim,
+        fontSize = 8.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(bottom = 3.dp),
+    )
+}
+
+@Composable
+private fun MonoRow(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
+        if (label.isNotEmpty()) {
+            Text(label, color = Ios.label, fontSize = 9.sp, modifier = Modifier.padding(end = 6.dp))
+        }
         Text(
-            text = procText + "\n" + syncText,
-            color = Color(0xFF80D8FF),
+            value,
+            color = Ios.text.copy(alpha = 0.88f),
             fontSize = 9.sp,
             fontFamily = FontFamily.Monospace,
             lineHeight = 12.sp,

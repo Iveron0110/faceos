@@ -41,10 +41,6 @@ class CameraController(
         providerFuture.addListener({
             val provider = providerFuture.get()
 
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-
             // 分析流分辨率：人脸对齐/活体都需要足够的像素（默认 640×480 下脸只有 120px，
             // 翻拍到 80×80 后屏幕摩尔纹全丢，活体模型就分不出真人和屏幕照片）
             val resolutionSelector = ResolutionSelector.Builder()
@@ -55,6 +51,15 @@ class CameraController(
                     )
                 )
                 .build()
+
+            // 预览流用同一套 4:3 选型：预览与分析的宽高比必须一致，
+            // 否则叠加层按 FILL_CENTER 计算出的框会和画面对不上（脸在框外）。
+            val preview = Preview.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .build()
+                .also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
 
             val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
