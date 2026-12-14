@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -99,8 +100,12 @@ fun SystemStatusPanel(
     }
 
     GlassCard(
-        modifier = modifier.fillMaxWidth(),
+        // 展开时给个上限 + 内部滚动：否则面板会把上面的指标/按钮顶出屏幕
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(max = 400.dp),
         padding = 12,
+        scrollable = expanded,
     ) {
         Row(
             modifier = Modifier

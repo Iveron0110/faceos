@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -46,6 +48,7 @@ object Ios {
 fun GlassCard(
     modifier: Modifier = Modifier,
     padding: Int = 14,
+    scrollable: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
@@ -53,6 +56,7 @@ fun GlassCard(
             .clip(RoundedCornerShape(Ios.radius))
             .background(Ios.cardBg)
             .border(0.6.dp, Ios.cardBorder, RoundedCornerShape(Ios.radius))
+            .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier)
             .padding(padding.dp),
         content = content,
     )
