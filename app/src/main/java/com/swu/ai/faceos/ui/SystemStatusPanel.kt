@@ -51,6 +51,7 @@ fun SystemStatusPanel(
     poolSize: () -> Int,
     activeWorkers: () -> Int,
     ipcInfo: () -> String,
+    libraryInfo: () -> String = { "—" },
     modifier: Modifier = Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -98,12 +99,8 @@ fun SystemStatusPanel(
     }
 
     GlassCard(
-        modifier = modifier
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp)
-            .padding(bottom = 10.dp)
-            .fillMaxWidth(),
-        padding = 14,
+        modifier = modifier.fillMaxWidth(),
+        padding = 12,
     ) {
         Row(
             modifier = Modifier
@@ -148,6 +145,9 @@ fun SystemStatusPanel(
         Divider()
         SectionLabel("IPC 通道")
         ipcText.split("\n").forEach { MonoRow("", it) }
+        Divider()
+        SectionLabel("人脸库")
+        MonoRow("", libraryInfo())
     }
 }
 

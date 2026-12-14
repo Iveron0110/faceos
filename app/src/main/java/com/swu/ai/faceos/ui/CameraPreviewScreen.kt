@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
@@ -37,6 +39,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -547,103 +550,138 @@ private fun DetectionPreview(
             }
         }
 
-        // ── 顶部信息卡（iOS 风格：毛玻璃卡片 + 大号数字 + 胶囊标签）──
+        // 上下渐变暗角：让画面与浮层自然过渡（iPhone 相机的做法），不是硬压一块黑
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(150.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Black.copy(alpha = 0.42f),
+                        1f to Color.Transparent,
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(230.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = 0.5f),
+                    )
+                )
+        )
+
+        // ── 顶部窄状态条：只有标题/模式/判定两行，尽量把画面让出来 ──
+        val recPair = shownVerify.split(" ｜ ")
+        val recLine = recPair.getOrElse(0) { "" }.removePrefix("识别：")
+        val liveLine = recPair.getOrElse(1) { "—" }.removePrefix("活体：")
+        val recColor = when {
+            recLine.contains("陌生人") -> Ios.warning
+            recLine.contains("未检测") || recLine.startsWith("—") -> Ios.label
+            recLine.contains("不完整") || recLine.contains("暂无可注册") -> Ios.warning
+            else -> Ios.text
+        }
+        val liveColor = when {
+            liveLine.contains("翻拍") -> Ios.danger
+            liveLine.contains("真人") -> Ios.success
+            else -> Ios.label
+        }
+
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp)
-                .padding(top = 6.dp)
+                .padding(top = 4.dp)
                 .fillMaxWidth(),
         ) {
-            val parts = shownVerify.split(" ｜ ")
-            val recLine = parts.getOrElse(0) { "" }.removePrefix("识别：")
-            val liveLine = parts.getOrElse(1) { "—" }.removePrefix("活体：")
-            val recColor = when {
-                recLine.contains("陌生人") -> Ios.warning
-                recLine.contains("未检测") || recLine.startsWith("—") -> Ios.label
-                recLine.contains("不完整") || recLine.contains("暂无可注册") -> Ios.warning
-                recLine.contains("ID-1") -> Ios.text
-                else -> Ios.text
-            }
-            val liveColor = when {
-                liveLine.contains("翻拍") -> Ios.danger
-                liveLine.contains("真人") -> Ios.success
-                else -> Ios.label
-            }
-
-            GlassCard(modifier = Modifier.fillMaxWidth(), padding = 16) {
+            GlassCard(modifier = Modifier.fillMaxWidth(), padding = 12) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "FaceOS",
-                            color = Ios.text,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            "端侧人脸识别 · 静默活体",
-                            color = Ios.label,
-                            fontSize = 9.5.sp,
-                            modifier = Modifier.padding(top = 1.dp),
-                        )
-                    }
-                    Chip(if (client.isRemote) "双进程" else "单进程", tint = Ios.text.copy(alpha = 0.9f))
+                    Text(
+                        "FaceOS",
+                        color = Ios.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Chip(
+                        if (client.isRemote) "双进程" else "单进程",
+                        tint = Ios.text.copy(alpha = 0.9f),
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
                     Chip(
                         if (cfg.quantized) "INT8" else "FP32",
                         tint = Ios.text.copy(alpha = 0.9f),
-                        modifier = Modifier.padding(start = 6.dp),
+                        modifier = Modifier.padding(start = 5.dp),
                     )
                 }
-                Divider()
-                Row {
-                    Column(Modifier.weight(1.15f)) {
-                        Text("识别", color = Ios.label, fontSize = 9.sp)
-                        Text(
-                            recLine.ifEmpty { "—" },
-                            color = recColor,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Column(Modifier.weight(0.85f)) {
-                        Text("活体", color = Ios.label, fontSize = 9.sp)
-                        Text(
-                            liveLine,
-                            color = liveColor,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                Row(
+                    modifier = Modifier
+                        .padding(top = 7.dp)
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("识别", color = Ios.label, fontSize = 9.sp)
+                    // fill = false：判定短的时候不撑开，长了再压缩省略，保证两列贴在一起
+                    Text(
+                        recLine.ifEmpty { "—" },
+                        color = recColor,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(start = 5.dp, end = 16.dp),
+                    )
+                    Text("活体", color = Ios.label, fontSize = 9.sp)
+                    Text(
+                        liveLine,
+                        color = liveColor,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(start = 5.dp),
+                    )
                 }
-                Divider()
+                val hint = listOf(notReady, faceNote, bankNote).firstOrNull { it.isNotEmpty() }
+                if (hint != null) {
+                    Text(
+                        hint,
+                        color = Ios.warning,
+                        fontSize = 8.5.sp,
+                        maxLines = 2,
+                        modifier = Modifier.padding(top = 5.dp),
+                    )
+                }
+            }
+        }
+
+        // ── 底部控制条：指标 + 注册/删除，放在手边不挡脸 ──
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 8.dp)
+                .fillMaxWidth(),
+        ) {
+            GlassCard(modifier = Modifier.fillMaxWidth(), padding = 12) {
                 Row {
                     StatCell("往返", mRt.toString(), "ms", modifier = Modifier.weight(1f))
                     StatCell("P95", mP95.toString(), "ms", modifier = Modifier.weight(1f))
                     StatCell("实测", mFps.toString(), "fps", modifier = Modifier.weight(1f))
                     StatCell("丢弃", mDrop.toString(), "帧", tint = Ios.label, modifier = Modifier.weight(1f))
                 }
-                if (notReady.isNotEmpty()) {
-                    Text(
-                        notReady,
-                        color = Ios.warning,
-                        fontSize = 9.sp,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
-                if (faceNote.isNotEmpty()) {
-                    Text(
-                        faceNote,
-                        color = Ios.warning,
-                        fontSize = 9.sp,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-                Row(modifier = Modifier.padding(top = 12.dp)) {
+                Row(modifier = Modifier.padding(top = 9.dp)) {
                     PillButton(
                         text = "注册 / 覆盖 ID-1",
                         filled = true,
@@ -680,34 +718,28 @@ private fun DetectionPreview(
                         verify = "识别：人脸库已清空，下一张脸将建档为 ID-1 ｜ 活体：—"
                     }
                 }
-                Text(
-                    text = buildString {
-                        append("库指纹 ${cfg.featureFingerprint()}")
-                        if (bankNote.isNotEmpty()) append("\n$bankNote")
-                    },
-                    color = if (bankNote.isEmpty()) Ios.labelDim else Ios.warning,
-                    fontSize = 8.sp,
-                    maxLines = 3,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
             }
+            SystemStatusPanel(
+                mainPid = Process.myPid(),
+                aiPid = client.enginePid,
+                availablePermits = { gate.availablePermits() },
+                totalPermits = { gate.totalPermits() },
+                inFlight = { gate.inFlightCount() },
+                acceptedFrames = { gate.acceptedCount() },
+                droppedFrames = { gate.droppedCount() },
+                queueSize = { workers.queue.size },
+                poolSize = { workers.poolSize },
+                activeWorkers = { workers.activeCount },
+                ipcInfo = { client.ipcSnapshot() },
+                libraryInfo = {
+                    buildString {
+                        append(cfg.featureFingerprint())
+                        append(" · 模板 $bankCount 个")
+                    }
+                },
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
-
-        // ── 底部系统状态面板 ──
-        SystemStatusPanel(
-            mainPid = Process.myPid(),
-            aiPid = client.enginePid,
-            availablePermits = { gate.availablePermits() },
-            totalPermits = { gate.totalPermits() },
-            inFlight = { gate.inFlightCount() },
-            acceptedFrames = { gate.acceptedCount() },
-            droppedFrames = { gate.droppedCount() },
-            queueSize = { workers.queue.size },
-            poolSize = { workers.poolSize },
-            activeWorkers = { workers.activeCount },
-            ipcInfo = { client.ipcSnapshot() },
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
     }
 }
 
