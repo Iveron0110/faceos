@@ -31,6 +31,13 @@ adb install -r --no-streaming app\build\outputs\apk\debug\app-debug.apk
 
 ## 3. 运行
 
+### 3.0 直接安装（免编译）
+
+已构建好的调试包挂在 Release：`Releases → v1.0 → FaceOS-v1.0-debug.apk`（约 61MB，arm64-v8a）。
+下载后直接点击安装，或 `adb install -r FaceOS-v1.0-debug.apk`。
+
+包内只声明了相机权限，没有网络权限，装完拔网线也能跑。
+
 ### 3.1 正常演示
 
 ```bat
