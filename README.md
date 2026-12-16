@@ -250,6 +250,9 @@ adb shell "atrace --async_stop"
 上屏等待 15.8ms 是 Compose 重组 + SurfaceFlinger 合成的固定成本。
 另外 `FaceOS/overlay` 每次 0.75ms（779 次），画框本身不是瓶颈。
 
+事件链示意图：`figs/trace_chain.png`（单帧：采集 → 投递 → 推理 → 上屏）、
+`figs/trace_timeline_async.png`（异步流水线时间线，可直接看到相机线程与工作线程的交叠）。
+
 **队列 ≠ 调度**：`投递等待` 量的是应用层——位图进了 `frame-worker` 的 `ArrayBlockingQueue` 之后，
 等某个工作线程来取的时间；它变长说明我们自己的队列积压（q0 不限流时会涨到几十毫秒）。
 而同一份 trace 里 `sched_wakeup / sched_switch` 记录的是内核把线程从 R 放到 CPU 上的动作，
