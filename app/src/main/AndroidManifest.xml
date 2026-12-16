@@ -4,6 +4,14 @@
 
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!--
+      显式移除依赖库合并进来的网络权限（CameraX / ONNX Runtime 的 manifest 会带进来）。
+      本应用全程离线：三个模型打包在 assets，没有任何网络客户端代码。
+      留着 INTERNET 会让"离线"这句话在答辩时没法自证，所以直接 remove。
+    -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+
     <!-- 本实验必须使用前置摄像头 -->
     <uses-feature
         android:name="android.hardware.camera.any"
