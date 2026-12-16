@@ -47,3 +47,8 @@ local.properties
 /tools/liveness_ref/*.onnx
 /tools/liveness_ref/*.jpg
 /bench/*.png
+
+# 根目录打包/备份压缩包：体积远超 GitHub 单文件 100MB 上限
+/*.zip
+/*.7z
+/*.rar
